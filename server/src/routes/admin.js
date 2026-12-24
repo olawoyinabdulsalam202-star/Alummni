@@ -1,0 +1,185 @@
+import { Router } from 'express';
+import { supabase } from '../supabase.js';
+import { requireUser, requireRole } from '../middleware/auth.js';
+import { sendSchoolMessage, sendReceipt } from '../email.js';
+
+const router = Router();
+router.use(requireUser, requireRole('admin'));
+const fail = (res, status, message) => res.status(status).json({ error: { message } });
+const money = (amount) => Number(amount || 0) / 100;
+const followUpCutoff = () => {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map((part) => [part.type, part.value]));
+  return new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day) + 2, 12)).toISOString().slice(0, 10);
+};
+const audit = (actor, action, type, id, details = {}) => supabase.from('audit_log').insert({ actor_id: actor, action, target_type: type, target_id: id, details });
+const documentKinds = ['registration_certificate', 'accreditation', 'proof_of_address'];
+
+router.get('/stats', async (req, res) => {
+  const [{ data: pledges, error }, { count: activeProjects }, { count: pendingSchools }, { count: pendingProjects }] = await Promise.all([
+    supabase.from('contributions').select('amount,status,created_at'),
+    supabase.from('projects').select('id', { count: 'exact', head: true }).eq('status', 'active'),
+    supabase.from('schools').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
+    supabase.from('projects').select('id', { count: 'exact', head: true }).eq('status', 'pending_review'),
+  ]);
+  if (error) return fail(res, 500, 'Could not load admin stats');
+  const now = new Date(); const monthStart = new Date(now.getFullYear(), now.getMonth(), 1); const received = pledges.filter((p) => p.status === 'received');
+  res.json({ data: { totalReceived: money(received.reduce((s, p) => s + Number(p.amount), 0)), receivedThisMonth: money(received.filter((p) => new Date(p.created_at) >= monthStart).reduce((s, p) => s + Number(p.amount), 0)), totalPledged: money(pledges.filter((p) => p.status === 'pledged').reduce((s, p) => s + Number(p.amount), 0)), activeProjects: activeProjects || 0, projectsThisMonth: 0, pendingSchools: pendingSchools || 0, pendingProjects: pendingProjects || 0 } });
+});
+
+router.get('/attention', async (req, res) => {
+  const start = new Date(); start.setDate(start.getDate() - ((start.getDay() + 6) % 7)); start.setHours(0, 0, 0, 0);
+  const [{ data: sent, error }, { count: receivedThisWeek }] = await Promise.all([
+    supabase.from('email_log').select('contribution_id').eq('template', 'school_message').in('status', ['sent', 'delivered']),
+    supabase.from('contributions').select('id', { count: 'exact', head: true }).eq('status', 'received').gte('received_at', start.toISOString()),
+  ]);
+  if (error) return fail(res, 500, 'Could not load attention items');
+  const ids = [...new Set(sent.map((e) => e.contribution_id))];
+  const { data: pledgeFollowUps, error: pledgeError } = ids.length ? await supabase.from('contributions').select('id,reference,amount,created_at,projects(title,schools(name))').in('id', ids).eq('status', 'pledged') : { data: [], error: null };
+  if (pledgeError) return fail(res, 500, 'Could not load attention items');
+  const [{ data: schools }, { data: projects }] = await Promise.all([supabase.from('schools').select('id,name,created_at').eq('status', 'pending'), supabase.from('projects').select('id,title,created_at').eq('status', 'pending_review')]);
+  res.json({ data: { total: (schools?.length || 0) + (projects?.length || 0) + pledgeFollowUps.length, schoolVerifications: schools || [], projectApprovals: projects || [], pledgeFollowUps: pledgeFollowUps.map((p) => ({ contributionId: p.id, reference: p.reference, projectTitle: p.projects.title, schoolName: p.projects.schools.name, amount: money(p.amount), createdAt: p.created_at })), receivedThisWeek: receivedThisWeek || 0 } });
+});
+
+router.get('/schools', async (req, res) => {
+  let q = supabase.from('schools').select('id,name,city,created_at,status').order('created_at', { ascending: false });
+  if (req.query.status) q = q.eq('status', req.query.status);
+  const { data, error } = await q; if (error) return fail(res, 500, 'Could not load schools');
+  res.json({ data: data.map((s) => ({ id: s.id, name: s.name, city: s.city, registeredAt: s.created_at, status: s.status })) });
+});
+
+router.get('/schools/:schoolId', async (req, res) => {
+  const { data: school, error } = await supabase.from('schools').select('*').eq('id', req.params.schoolId).maybeSingle();
+  if (error) return fail(res, 500, 'Could not load school'); if (!school) return fail(res, 404, 'School not found');
+  const { data: documents, error: docError } = await supabase.from('school_documents').select('*').eq('school_id', school.id).order('created_at', { ascending: false });
+  if (docError) return fail(res, 500, 'Could not load school documents');
+  res.json({ data: { school: { id: school.id, name: school.name, schoolType: school.school_type, address: school.address, city: school.city, email: school.contact_email, phone: school.contact_phone, registeredAt: school.created_at, status: school.status, reviewerNote: school.reviewer_note }, contactPerson: { fullName: school.contact_name, role: school.contact_role, email: school.contact_email, phone: school.contact_phone }, documents: documents.map((d) => ({ id: d.id, docType: d.doc_type, fileName: d.file_name, size: d.size_bytes, isValid: d.is_valid })) } });
+});
+
+router.get('/school-documents/:documentId/url', async (req, res) => {
+  const { data: doc, error } = await supabase.from('school_documents').select('storage_path').eq('id', req.params.documentId).maybeSingle();
+  if (error) return fail(res, 500, 'Could not load document'); if (!doc) return fail(res, 404, 'Document not found');
+  const { data, error: signError } = await supabase.storage.from('school-documents').createSignedUrl(doc.storage_path, 300);
+  if (signError) return fail(res, 500, 'Could not create document link');
+  res.json({ data: { url: data.signedUrl, expiresAt: new Date(Date.now() + 300000).toISOString() } });
+});
+
+router.patch('/school-documents/:documentId', async (req, res) => {
+  if (typeof req.body?.isValid !== 'boolean') return fail(res, 400, 'isValid must be a boolean');
+  const { data, error } = await supabase.from('school_documents').update({ is_valid: req.body.isValid }).eq('id', req.params.documentId).select('id,doc_type,file_name,size_bytes,is_valid').maybeSingle();
+  if (error) return fail(res, 500, 'Could not update document'); if (!data) return fail(res, 404, 'Document not found');
+  const decisionLog = await audit(req.user.id, 'school_document_validity_changed', 'school_document', data.id, { isValid: data.is_valid });
+  if (decisionLog.error) return fail(res, 500, 'Could not record decision');
+  res.json({ data: { id: data.id, docType: data.doc_type, fileName: data.file_name, size: data.size_bytes, isValid: data.is_valid } });
+});
+
+async function schoolDecision(req, res, status, note) {
+  const { data: school } = await supabase.from('schools').select('*').eq('id', req.params.schoolId).maybeSingle();
+  if (!school) return fail(res, 404, 'School not found');
+  if (status === 'approved') {
+    const { data: docs, error } = await supabase.from('school_documents').select('doc_type,is_valid').eq('school_id', school.id);
+    if (error) return fail(res, 500, 'Could not validate school documents');
+    const missing = documentKinds.filter((kind) => !docs.some((d) => d.doc_type === kind));
+    const invalid = docs.filter((d) => !d.is_valid).map((d) => d.doc_type);
+    const blocked = [...new Set([...missing, ...invalid])];
+    if (blocked.length) return fail(res, 409, `School documents must be uploaded and valid: ${blocked.join(', ')}`);
+  }
+  const { error } = await supabase.from('schools').update({ status, reviewer_note: note || null, ...(status === 'approved' ? { verified_at: new Date().toISOString() } : {}) }).eq('id', school.id);
+  if (error) return fail(res, 500, 'Could not update school');
+  const log = await audit(req.user.id, `school_${status}`, 'school', school.id, { note }); if (log.error) return fail(res, 500, 'Could not record decision');
+  await sendSchoolMessage({ to: school.contact_email, subject: `Alumni Fund school review: ${status}`, body: note || `Your school was ${status}.` });
+  res.json({ data: { status } });
+}
+router.post('/schools/:schoolId/approve', (req, res) => schoolDecision(req, res, 'approved', req.body?.note));
+router.post('/schools/:schoolId/request-changes', (req, res) => typeof req.body?.note !== 'string' || !req.body.note.trim() ? fail(res, 400, 'Note is required') : schoolDecision(req, res, 'changes_requested', req.body.note.trim()));
+router.post('/schools/:schoolId/decline', (req, res) => typeof req.body?.reason !== 'string' || !req.body.reason.trim() ? fail(res, 400, 'Reason is required') : schoolDecision(req, res, 'declined', req.body.reason.trim()));
+
+router.get('/school-change-requests', async (req, res) => {
+  const { data, error } = await supabase.from('school_change_requests').select('id,school_id,created_at,reason,changes,schools(name)').eq('status', 'pending').order('created_at');
+  if (error) return fail(res, 500, 'Could not load change requests');
+  res.json({ data: data.map((row) => ({ id: row.id, schoolId: row.school_id, schoolName: row.schools.name, createdAt: row.created_at, reason: row.reason, changes: row.changes || [] })) });
+});
+
+router.post('/school-change-requests/:id', async (req, res) => {
+  const { decision, note } = req.body || {};
+  if (!['approve', 'reject'].includes(decision)) return fail(res, 400, 'Invalid decision');
+  if (decision === 'reject' && (typeof note !== 'string' || !note.trim())) return fail(res, 400, 'Note is required');
+  const { data: change, error } = await supabase.from('school_change_requests').select('*').eq('id', req.params.id).maybeSingle();
+  if (error) return fail(res, 500, 'Could not load change request'); if (!change) return fail(res, 404, 'Change request not found'); if (change.status !== 'pending') return fail(res, 409, 'Change request is already resolved');
+  const { data: result, error: resolveError } = await supabase.rpc('resolve_school_change_request', { p_request_id: change.id, p_actor_id: req.user.id, p_decision: decision, p_note: note?.trim() || null });
+  if (resolveError) return fail(res, resolveError.code === 'P0001' ? 409 : resolveError.code === 'P0002' ? 404 : resolveError.code === '22023' ? 400 : 500, resolveError.code === 'P0001' ? 'Change request is already resolved' : resolveError.code === 'P0002' ? 'Change request not found' : resolveError.code === '22023' ? 'Note is required' : 'Could not resolve change request');
+  res.json({ data: { id: change.id, status: result } });
+});
+
+router.get('/projects', async (req, res) => {
+  let q = supabase.from('projects').select('id,title,target_amount,submitted_at,status,schools(name)').order('submitted_at', { ascending: false }); if (req.query.status) q = q.eq('status', req.query.status);
+  const { data, error } = await q; if (error) return fail(res, 500, 'Could not load projects');
+  res.json({ data: data.map((p) => ({ id: p.id, title: p.title, schoolName: p.schools.name, targetAmount: money(p.target_amount), submittedAt: p.submitted_at, status: p.status })) });
+});
+
+router.put('/projects/:projectId/review', async (req, res) => {
+  const keys = ['costsReasonable','totalMatchesTarget','pitchClear','mediaQuality','noMisleadingClaims','completionDateRealistic','schoolInGoodStanding'];
+  const checks = req.body?.checks || req.body || {}; const note = req.body?.note;
+  if (keys.some((key) => typeof checks[key] !== 'boolean') || (note !== undefined && typeof note !== 'string')) return fail(res, 400, 'Review checklist is invalid');
+  const values = Object.fromEntries(keys.map((key) => [key, checks[key]]));
+  const { data, error } = await supabase.from('project_reviews').upsert({ project_id: req.params.projectId, checks: values, note: note || null, reviewer_id: req.user.id, updated_at: new Date().toISOString() }, { onConflict: 'project_id' }).select().maybeSingle();
+  if (error) return fail(res, 500, 'Could not save project review');
+  const decisionLog = await audit(req.user.id, 'project_review_saved', 'project', req.params.projectId, { checks: values, note: note || null });
+  if (decisionLog.error) return fail(res, 500, 'Could not record decision'); res.json({ data });
+});
+
+router.get('/projects/:projectId', async (req, res) => {
+  const { data: p, error } = await supabase.from('projects').select('*,categories(id,name),schools(id,name,status)').eq('id', req.params.projectId).maybeSingle();
+  if (error) return fail(res, 500, 'Could not load project'); if (!p) return fail(res, 404, 'Project not found');
+  const [{ data: items }, { data: review }, { data: media }] = await Promise.all([supabase.from('budget_items').select('item,quantity,unit_cost').eq('project_id', p.id), supabase.from('project_reviews').select('checks,note').eq('project_id', p.id).maybeSingle(), supabase.from('project_media').select('id,storage_path,type').eq('project_id', p.id).order('sort_order')]);
+  const budgetItems = items.map((i) => ({ item: i.item, quantity: Number(i.quantity), unitCost: money(i.unit_cost), lineTotal: money(Number(i.quantity) * Number(i.unit_cost)) })); const budgetTotal = budgetItems.reduce((s, i) => s + i.lineTotal, 0);
+  res.json({ data: { project: { id: p.id, slug: p.slug, title: p.title, pitch: p.pitch, category: p.categories, targetAmount: money(p.target_amount), targetCompletionDate: p.target_completion_date, status: p.status }, school: { id: p.schools.id, name: p.schools.name, status: p.schools.status }, checklist: { checks: review?.checks || {}, note: review?.note || null }, budgetItems, budgetTotal, budgetMatchesTarget: Math.round(budgetTotal * 100) === Number(p.target_amount), media: media.map((m) => ({ id: m.id, url: supabase.storage.from('project-media').getPublicUrl(m.storage_path).data.publicUrl, type: m.type })) } });
+});
+
+async function projectDecision(req, res, status, note) {
+  const { data: project } = await supabase.from('projects').select('id').eq('id', req.params.projectId).maybeSingle(); if (!project) return fail(res, 404, 'Project not found');
+  if (status === 'active') {
+    const { data: review } = await supabase.from('project_reviews').select('checks,note').eq('project_id', project.id).maybeSingle();
+    const keys = ['costsReasonable','totalMatchesTarget','pitchClear','mediaQuality','noMisleadingClaims','completionDateRealistic','schoolInGoodStanding'];
+    if (!review || keys.some((key) => review.checks?.[key] !== true)) return fail(res, 409, 'All seven review checks must pass');
+    note = note || review.note;
+  }
+  const { error } = await supabase.from('projects').update({ status, ...(status === 'active' ? { published_at: new Date().toISOString(), budget_reviewed_at: new Date().toISOString() } : {}) }).eq('id', project.id);
+  if (error) return fail(res, 500, 'Could not update project');
+  await supabase.from('project_reviews').update({ note: note || null, decision: status === 'active' ? 'approved' : status === 'changes_requested' ? 'changes_requested' : 'declined', reviewer_id: req.user.id }).eq('project_id', project.id);
+  const log = await audit(req.user.id, `project_${status}`, 'project', project.id, { note }); if (log.error) return fail(res, 500, 'Could not record decision');
+  res.json({ data: { status, ...(status === 'active' ? { publishedAt: new Date().toISOString() } : {}) } });
+}
+router.post('/projects/:projectId/approve', (req, res) => projectDecision(req, res, 'active', req.body?.note));
+router.post('/projects/:projectId/request-edits', (req, res) => typeof req.body?.note !== 'string' || !req.body.note.trim() ? fail(res, 400, 'Note is required') : projectDecision(req, res, 'changes_requested', req.body.note.trim()));
+router.post('/projects/:projectId/decline', (req, res) => typeof req.body?.reason !== 'string' || !req.body.reason.trim() ? fail(res, 400, 'Reason is required') : projectDecision(req, res, 'declined', req.body.reason.trim()));
+
+router.get('/transactions', async (req, res) => {
+  const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1); let q = supabase.from('contributions').select('id,reference,amount,status,created_at,receipt_sent_at,project_id,projects(title,schools(name))', { count: 'exact' }).order('created_at', { ascending: false });
+  if (req.query.status) q = q.eq('status', req.query.status);
+  if (req.query.followUp === 'true') { const { data: logs } = await supabase.from('email_log').select('contribution_id').eq('template','school_message').in('status',['sent','delivered']); const ids = [...new Set(logs.map((r) => r.contribution_id))]; if (!ids.length) return res.json({ data: { totalReceived: 0, totalPledged: 0, items: [], total: 0 } }); q = q.in('id', ids).eq('status','pledged'); }
+  const { data, count, error } = await q.range((page - 1) * 10, page * 10 - 1); if (error) return fail(res, 500, 'Could not load transactions');
+  const { data: totals } = await supabase.from('contributions').select('amount,status');
+  res.json({ data: { totalReceived: money(totals.filter((r) => r.status === 'received').reduce((s,r) => s + Number(r.amount),0)), totalPledged: money(totals.filter((r) => r.status === 'pledged').reduce((s,r) => s + Number(r.amount),0)), items: data.map((r) => ({ id:r.id, reference:r.reference, projectTitle:r.projects.title, schoolName:r.projects.schools.name, amount:money(r.amount), date:r.created_at, status:r.status, receiptSentAt:r.receipt_sent_at })), total:count || 0, page } });
+});
+
+router.get('/transactions/:contributionId', async (req, res) => {
+  const { data: row, error } = await supabase.from('contributions').select('*,projects(title,schools(name))').eq('id', req.params.contributionId).maybeSingle(); if (error) return fail(res,500,'Could not load transaction'); if (!row) return fail(res,404,'Transaction not found');
+  res.json({ data: { id:row.id, reference:row.reference, projectTitle:row.projects.title, schoolName:row.projects.schools.name, amount:money(row.amount), status:row.status, date:row.created_at, receiptSentAt:row.receipt_sent_at, receivedAt:row.received_at, reasons:row.cancel_reason } });
+});
+
+router.post('/transactions/:contributionId/mark-received', async (req, res) => {
+  if (!req.body?.receivedAt || typeof req.body.note !== 'string' || !req.body.note.trim()) return fail(res,400,'receivedAt and note are required');
+  const { data: row } = await supabase.from('contributions').select('id,status').eq('id',req.params.contributionId).maybeSingle(); if (!row) return fail(res,404,'Transaction not found'); if(row.status !== 'pledged') return fail(res,409,'Only pledged contributions can be marked received');
+  const { data: updated, error } = await supabase.from('contributions').update({status:'received',received_at:req.body.receivedAt}).eq('id',row.id).eq('status','pledged').select('id').maybeSingle(); if(error) return fail(res,500,'Could not mark transaction received'); if(!updated)return fail(res,409,'Only pledged contributions can be marked received');
+  const log = await audit(req.user.id,'mark_received','contribution',row.id,{note:req.body.note.trim(),receivedAt:req.body.receivedAt}); if(log.error) return fail(res,500,'Could not record decision'); res.json({data:{status:'received',receivedAt:req.body.receivedAt,markedBy:req.user.id}});
+});
+
+router.post('/transactions/:contributionId/cancel', async (req,res)=>{ if(typeof req.body?.reason!=='string'||!req.body.reason.trim()) return fail(res,400,'Reason is required'); const {data:row}=await supabase.from('contributions').select('id,status').eq('id',req.params.contributionId).maybeSingle(); if(!row) return fail(res,404,'Transaction not found'); if(row.status!=='pledged') return fail(res,409,'Only pledged contributions can be cancelled'); const {error}=await supabase.from('contributions').update({status:'cancelled',cancel_reason:req.body.reason.trim()}).eq('id',row.id); if(error)return fail(res,500,'Could not cancel transaction'); await audit(req.user.id,'cancel_contribution','contribution',row.id,{reason:req.body.reason.trim()}); res.json({data:{status:'cancelled'}}); });
+router.post('/transactions/:contributionId/resend-receipt', async(req,res)=>{ const {data:row}=await supabase.from('contributions').select('id').eq('id',req.params.contributionId).maybeSingle(); if(!row)return fail(res,404,'Transaction not found'); const sent=await sendReceipt(row.id); res.json({data:{sentAt:sent?new Date().toISOString():null}}); });
+
+router.get('/notes', async(req,res)=>{ let q=supabase.from('admin_notes').select('*').order('created_at',{ascending:false}); if(req.query.filter==='done')q=q.eq('is_done',true); if(req.query.filter==='follow_up_due')q=q.eq('is_done',false).lte('follow_up_date',followUpCutoff()); const [{data,error},{data:due,error:dueError}]=await Promise.all([q,supabase.from('admin_notes').select('id').eq('is_done',false).lte('follow_up_date',followUpCutoff())]); if(error||dueError)return fail(res,500,'Could not load notes'); res.json({data:{items:data,followUpDueCount:due.length}}); });
+router.post('/notes',async(req,res)=>{const b=req.body||{}; if(!['school','donor'].includes(b.subjectType)||!['follow_up','satisfaction','call','email','site_visit'].includes(b.kind)||typeof b.body!=='string'||!b.body.trim()||(b.kind==='follow_up'&&!b.followUpDate))return fail(res,400,'Note details are invalid'); const {data,error}=await supabase.from('admin_notes').insert({subject_type:b.subjectType,subject_id:b.subjectId,kind:b.kind,body:b.body.trim(),follow_up_date:b.followUpDate||null,author_id:req.user.id}).select().maybeSingle(); if(error)return fail(res,500,'Could not create note'); res.status(201).json({data});});
+router.patch('/notes/:noteId',async(req,res)=>{if(typeof req.body?.isDone!=='boolean')return fail(res,400,'isDone must be a boolean');const {data,error}=await supabase.from('admin_notes').update({is_done:req.body.isDone}).eq('id',req.params.noteId).select().maybeSingle();if(error)return fail(res,500,'Could not update note');if(!data)return fail(res,404,'Note not found');res.json({data});});
+router.get('/note-subjects',async(req,res)=>{const search=String(req.query.search||'').toLowerCase();const [{data:schools},{data:contribs}]=await Promise.all([supabase.from('schools').select('id,name'),supabase.from('contributions').select('id,full_name,visibility').eq('visibility','public')]);res.json({data:[...schools.map(s=>({type:'school',id:s.id,name:s.name})),...contribs.filter(c=>c.full_name?.toLowerCase().includes(search)).map(c=>({type:'donor',id:c.id,name:c.full_name}))].filter(r=>r.name.toLowerCase().includes(search))});});
+
+export default router;

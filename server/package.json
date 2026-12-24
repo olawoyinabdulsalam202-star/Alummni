@@ -1,0 +1,28 @@
+{
+  "name": "alumni-fund-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch --env-file=.env src/index.js",
+    "seed": "node --env-file=.env scripts/seed.js",
+    "test:routes": "node --env-file=.env scripts/route-smoke.js",
+    "test:email": "node --env-file=.env scripts/test-email.js",
+    "test:admin-script": "node scripts/admin-account.test.js",
+    "create-admin": "node --env-file=.env scripts/create-admin.js"
+  },
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.57.0",
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.1.0",
+    "multer": "^2.0.2",
+    "pdfkit": "^0.17.2",
+    "resend": "^6.0.2",
+    "zod": "^4.1.5"
+  }
+}
