@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
 import { supabase } from '../src/supabase.js';
 
-process.env.EMAIL_API_KEY = '';
+process.env.NODE_ENV = 'test';
+process.env.BREVO_API_KEY = '';
+process.env.EMAIL_WEBHOOK_SECRET ||= 'route-test-webhook-secret';
 process.env.RATE_LIMIT_WINDOW_MS = '3000';
 process.env.CORS_ORIGINS = 'http://localhost:3000,http://localhost:5173';
 const { default: app, parseAllowedOrigins } = await import('../src/app.js');

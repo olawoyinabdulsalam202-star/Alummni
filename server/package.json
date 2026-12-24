@@ -9,6 +9,7 @@
     "seed": "node --env-file=.env scripts/seed.js",
     "test:routes": "node --env-file=.env scripts/route-smoke.js",
     "test:email": "node --env-file=.env scripts/test-email.js",
+    "test:mailer": "node scripts/mailer.test.js",
     "test:admin-script": "node scripts/admin-account.test.js",
     "create-admin": "node --env-file=.env scripts/create-admin.js"
   },
@@ -22,7 +23,6 @@
     "express-rate-limit": "^8.1.0",
     "multer": "^2.0.2",
     "pdfkit": "^0.17.2",
-    "resend": "^6.0.2",
     "zod": "^4.1.5"
   }
 }

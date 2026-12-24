@@ -94,3 +94,11 @@ The first expanded review run passed 279/280 and caught the anonymous dedication
 | Atomic pledge migration | Existing migrations unchanged | No | Yes | User confirmed it is applied |
 | Project update media | No | No | Yes | Previous live pass succeeded |
 | Receipt render/compare | No | No | No | Sample PNG absent |
+
+## Brevo email provider update (2026-12-24)
+
+- Replaced the Resend client in `server/src/email.js` with the shared `server/src/lib/mailer.js` `sendEmail({ to, subject, html, text })` function. Receipt and school-message call sites remain in place; donor replies retain their `replyTo` address.
+- The mailer uses Node's global `fetch`, a 10-second abort timeout, one retry for network errors and HTTP 5xx, and no retry for 4xx. Delivery failures are returned to callers and log only the HTTP status and sanitized provider code; HTTP 429 logs `email provider rate limit reached`.
+- Added startup validation for `BREVO_API_KEY` and `EMAIL_FROM` in production. Development with no API key logs one fixed warning and resolves without sending.
+- Replaced provider settings in `.env.example`, `render.yaml`, and the README. Removed Resend from `package.json` and the lockfile. Added `npm run test:mailer` with mocked fetch coverage for payload, headers, retries, non-throwing failures, startup config, disabled mode, 429, and log privacy.
+- `npm run test:mailer`: passed. Package JSON and lockfile parse checks: passed. `npm run test:email -- test@example.com`: returned `success`, confirming one live Brevo delivery to the supplied test address. `npm run test:routes`: 285/285 passed after excluding anonymous dedication from school receipt messages and recorded message bodies. The test harness uses an ephemeral local webhook signing secret when none is configured in `.env`, so route tests do not require a production webhook secret.

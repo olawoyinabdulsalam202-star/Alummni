@@ -1,19 +1,17 @@
-import { Resend } from 'resend';
-
 try {
   const to = process.argv[2];
   if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) throw new TypeError();
-  if (!process.env.EMAIL_API_KEY || !process.env.EMAIL_FROM) throw new Error();
-  const resend = new Resend(process.env.EMAIL_API_KEY);
-  const { error } = await resend.emails.send({
-    from: process.env.EMAIL_FROM,
-    to,
-    subject: 'Alumni Fund email delivery test',
-    text: 'This is a test email from the Alumni Fund backend.',
-  });
-  if (error) throw error;
-  process.stdout.write('success\n');
+  const originalWarn = console.warn;
+  const originalError = console.error;
+  console.warn = () => {};
+  console.error = () => {};
+  const { sendEmail } = await import('../src/lib/mailer.js');
+  const result = await sendEmail({ to, subject: 'Alumni Fund email delivery test', text: 'This is a test email from the Alumni Fund backend.', html: '<p>This is a test email from the Alumni Fund backend.</p>' });
+  console.warn = originalWarn;
+  console.error = originalError;
+  if (result.sent) process.stdout.write('success\n');
+  else process.stdout.write(`HTTP ${result.status ?? 0} ${result.code ?? 'EMAIL_DISABLED'}\n`);
 } catch (error) {
-  process.stdout.write(`${error?.constructor?.name || 'Error'}\n`);
+  process.stdout.write('HTTP 0 EMAIL_SEND_FAILED\n');
   process.exitCode = 1;
 }
