@@ -2,6 +2,13 @@
 
 Updated 24 December 2026.
 
+## Admin two-step sign-in
+
+- `requireUser` now records the token's `aal` claim on `req.user` (`aal1` when missing). New `requireMfa` refuses anything but `aal2` with 403 `mfa_required`; it is applied to every `/admin` route next to `requireRole('admin')`. `GET /me` and the school routes are unchanged.
+- `npm run test:auth` (new, no Supabase needed) passed 8/8: aal recording, missing and bad tokens, aal1 refused and aal2 allowed on admin routes, `requireRole` unchanged, and the TOTP helper against the RFC 6238 test vectors.
+- `scripts/route-smoke.js` now sets up a TOTP factor for its temporary admin and uses the aal2 token for admin routes, and adds two checks: password-only admin `/me` is 200, and password-only `/admin/stats` is 403 `mfa_required`. **Not run yet:** no Supabase project is configured in this workspace.
+- Needs in Supabase: TOTP MFA enabled. Recommended: public sign-up off.
+
 ## Production readiness review
 
 - Added `npm run create-admin -- admin@example.com [--reset-password]`. It displays the Supabase project host, requires the exact answer `yes` before any write, uses Supabase Auth admin create/update password operations, and only emits a generated password when an admin is created or reset. It does not write passwords or hashes to `profiles`. `npm run test:admin-script` checks password length, Auth storage calls, no profile password fields, reset behavior and idempotency.

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
 import { supabase } from '../src/supabase.js';
+import { totp } from './totp.js';
 
 process.env.NODE_ENV = 'test';
 process.env.BREVO_API_KEY = '';
@@ -69,6 +70,18 @@ async function addAccount(role) {
   if (signError) throw new Error(`Could not sign in temporary ${role} identity`);
   return signed.session.access_token;
 }
+// Admin routes need a session that passed the authenticator code (aal2):
+// set up an authenticator for the temporary admin and enter its current code.
+async function passSecondStep({ email, password }) {
+  const client = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_PUBLISHABLE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
+  const { error: signError } = await client.auth.signInWithPassword({ email, password });
+  if (signError) throw new Error('Could not sign in temporary admin for two-step sign-in');
+  const { data: factor, error: enrollError } = await client.auth.mfa.enroll({ factorType: 'totp' });
+  if (enrollError) throw new Error('Could not set up an authenticator for the temporary admin: is TOTP MFA turned on in Supabase?');
+  const { data: verified, error: verifyError } = await client.auth.mfa.challengeAndVerify({ factorId: factor.id, code: totp(factor.totp.secret) });
+  if (verifyError || !verified?.access_token) throw new Error('Could not pass two-step sign-in for the temporary admin');
+  return verified.access_token;
+}
 async function makeProject(schoolToken, title, targetAmount, status = 'draft') {
   const result = await request('POST', '/schools/me/projects', { token: schoolToken, body: { title, categoryId, targetAmount, pitch: '**Test** [secure](https://example.com) [unsafe](javascript:alert(1)) <script>bad()</script>' } });
   if (result.status !== 201) throw new Error('Could not create test project through API');
@@ -106,7 +119,8 @@ try {
   record('CORS allows an exact localhost origin', localCors.status === 200 && localCors.headers?.get?.('access-control-allow-origin') === 'http://localhost:5173');
   const refusedCors = await request('GET', '/health', { origin: 'https://not-allowed.example' });
   record('CORS rejects an unlisted origin', refusedCors.status === 403);
-  const adminToken = await addAccount('admin');
+  const adminPasswordToken = await addAccount('admin');
+  const adminToken = await passSecondStep(accounts[accounts.length - 1]);
   const schoolToken = await addAccount('school');
   const primarySchoolId = schoolId;
   const secondSchoolToken = await addAccount('school');
@@ -186,6 +200,8 @@ try {
   expect('username availability', await request('GET', `/auth/schools/username-available?username=codex_missing_${tag}`), 200);
   const me = await request('GET', '/me', { token: schoolToken }); expect('school /me', me, 200);
   const adminMe = await request('GET', '/me', { token: adminToken }); expect('admin /me', adminMe, 200);
+  expect('admin /me with password only (aal1)', await request('GET', '/me', { token: adminPasswordToken }), 200);
+  expect('admin route refuses password-only session', await request('GET', '/admin/stats', { token: adminPasswordToken }), 403, (r) => r.json?.error?.code === 'mfa_required');
   expect('school login success',await request('POST','/auth/schools/login',{body:{schoolName:`Route Test School ${tag}`,identifier:accounts.find((a)=>a.id===me.json.data.id).email,password:accounts.find((a)=>a.id===me.json.data.id).password}}),200);
   expect('wrong school name login',await request('POST','/auth/schools/login',{body:{schoolName:'Wrong School',identifier:accounts.find((a)=>a.id===me.json.data.id).email,password:accounts.find((a)=>a.id===me.json.data.id).password}}),401);
   expect('school token refused admin role', await request('GET', '/admin/stats', { token: schoolToken }), 403);

@@ -34,18 +34,29 @@ Run `npm run test:routes` from `server/` for the live route suite. It creates un
 
 Run `npm run test:admin-script` from `server/` to verify admin password creation, reset and idempotency without contacting Supabase.
 
+Run `npm run test:auth` from `server/` to check the sign-in middleware without contacting Supabase: password-only (`aal1`) admin sessions are refused on `/admin/*`, and `aal2` sessions pass.
+
 To send one real provider email to an address you supply, run `npm run test:email -- you@example.com` from `server/`. It prints only `success` or the HTTP status and provider error code.
 
 ## Email setup
 
 Create an API key in Brevo and set it as `BREVO_API_KEY`. Verify the sender address in Brevo before sending, then configure `EMAIL_FROM` and optionally `EMAIL_FROM_NAME`. Brevo's [Free plan allows up to 300 emails per day](https://help.brevo.com/hc/en-us/articles/208580669-FAQs-What-are-the-limits-of-the-Free-plan).
 
-Create the first admin with `npm run create-admin -- admin@example.com` from `server/`. It prints the configured Supabase host and requires typing `yes` before writing. Copy the generated password from the terminal to a secure password manager. Running it again leaves an existing admin unchanged; use `npm run create-admin -- admin@example.com --reset-password` to generate and print a replacement. Admin credentials use Supabase Auth, the same credential store used by `signInWithPassword`.
+Create the first admin with `npm run create-admin -- admin@example.com` from `server/`. It prints the configured Supabase host and requires typing `yes` before writing. Copy the generated password from the terminal to a secure password manager. On first sign-in to the admin app, the admin also sets up an authenticator app (see Admin two-step sign-in). Running it again leaves an existing admin unchanged; use `npm run create-admin -- admin@example.com --reset-password` to generate and print a replacement. Admin credentials use Supabase Auth, the same credential store used by `signInWithPassword`.
+
+## Admin two-step sign-in
+
+Every `/admin/*` route requires a session that passed an authenticator app code: Supabase MFA (TOTP), assurance level `aal2`. A password-only session (`aal1`) gets `403` with `{ "error": { "message": "Two-step sign-in required", "code": "mfa_required" } }`. `GET /me` accepts `aal1`, because the admin app checks the role there before asking for the code. The admin app sets up the authenticator from a QR code on the first sign-in and asks for a code on every sign-in after that; this server takes part only through the `aal` claim in the token.
+
+- TOTP must be enabled in the Supabase project: Authentication → Multi-Factor (Sign In / Providers → Multi-Factor on some dashboard versions). Without it, admins can't finish signing in.
+- An admin who loses their phone: in Supabase, Authentication → Users → the admin → remove their MFA factor. On their next sign-in the admin app asks them to set one up again.
+- The route suite sets up an authenticator for its temporary admin and passes the code step itself, so it also needs TOTP enabled.
 
 ## Production checklist
 
 - Set these application variables in Render: `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `SUPABASE_PUBLISHABLE_KEY`, and `CORS_ORIGINS`. `CORS_ORIGINS` is a comma-separated list of exact frontend origins, such as `https://alumni.example.org`; do not include a wildcard or trailing slash. Local origins such as `http://localhost:3000` are supported.
 - For email delivery and signed email webhooks, also set `BREVO_API_KEY`, `EMAIL_FROM`, `EMAIL_FROM_NAME`, `EMAIL_REPLY_DOMAIN`, and `EMAIL_WEBHOOK_SECRET`. `PORT` is supplied by Render. `RATE_LIMIT_WINDOW_MS` is optional and defaults to 900000. Seed-only `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`, `SEED_SCHOOL_EMAIL`, and `SEED_SCHOOL_PASSWORD` are needed only when running the seed script.
+- In Supabase Authentication, enable TOTP multi-factor (required for admin sign-in) and turn off "Allow new users to sign up": schools register through `POST /auth/schools/register` and admins through `npm run create-admin`, both with the server secret, so public sign-up isn't needed.
 - Apply migrations in this order: `supabase/migrations/20261215000000_initial_schema.sql`, `supabase/migrations/20261219000000_changes.sql`, then `supabase/migrations/20261223000000_atomic_pledges.sql`.
 - Ensure these Supabase Storage buckets exist: `project-media` (public read; uploads through the server), `school-logos` (public read; uploads through the server), and `school-documents` (private; admins receive short-lived signed URLs). Project update media uses `project-media`. Receipt PDFs are generated in memory and streamed from the API; no receipt file is written to the service disk or persisted in a bucket.
 - After deploy, configure the email provider's signed inbound webhook at `https://<service>.onrender.com/webhooks/email-inbound` and its delivery-event webhook at `https://<service>.onrender.com/webhooks/email-events`. Alumni Fund does not accept in-app payments and has no payment-provider webhook.

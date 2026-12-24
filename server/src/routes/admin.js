@@ -1,10 +1,10 @@
 import { Router } from 'express';
 import { supabase } from '../supabase.js';
-import { requireUser, requireRole } from '../middleware/auth.js';
+import { requireUser, requireRole, requireMfa } from '../middleware/auth.js';
 import { sendSchoolMessage, sendReceipt } from '../email.js';
 
 const router = Router();
-router.use(requireUser, requireRole('admin'));
+router.use(requireUser, requireRole('admin'), requireMfa);
 const fail = (res, status, message) => res.status(status).json({ error: { message } });
 const money = (amount) => Number(amount || 0) / 100;
 const followUpCutoff = () => {
