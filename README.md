@@ -151,6 +151,8 @@ All JSON responses use `{ "data": ... }` on success and `{ "error": { "message":
 | POST | `/admin/transactions/:contributionId/cancel` |
 | POST | `/admin/transactions/:contributionId/resend-receipt` |
 | GET, POST | `/admin/notes` |
+| GET, POST | `/admin/categories` |
+| PATCH | `/admin/categories/:categoryId` |
 | GET | `/admin/note-subjects?search=` |
 | PATCH | `/admin/notes/:noteId` |
 

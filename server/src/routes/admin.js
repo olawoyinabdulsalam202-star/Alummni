@@ -182,4 +182,50 @@ router.post('/notes',async(req,res)=>{const b=req.body||{}; if(!['school','donor
 router.patch('/notes/:noteId',async(req,res)=>{if(typeof req.body?.isDone!=='boolean')return fail(res,400,'isDone must be a boolean');const {data,error}=await supabase.from('admin_notes').update({is_done:req.body.isDone}).eq('id',req.params.noteId).select().maybeSingle();if(error)return fail(res,500,'Could not update note');if(!data)return fail(res,404,'Note not found');res.json({data});});
 router.get('/note-subjects',async(req,res)=>{const search=String(req.query.search||'').toLowerCase();const [{data:schools},{data:contribs}]=await Promise.all([supabase.from('schools').select('id,name'),supabase.from('contributions').select('id,full_name,visibility').eq('visibility','public')]);res.json({data:[...schools.map(s=>({type:'school',id:s.id,name:s.name})),...contribs.filter(c=>c.full_name?.toLowerCase().includes(search)).map(c=>({type:'donor',id:c.id,name:c.full_name}))].filter(r=>r.name.toLowerCase().includes(search))});});
 
+// Project categories. The public list is GET /public/categories. Names are
+// unique whatever their case (categories_name_lower_uidx), hence the 409.
+const categoryNameMax = 40;
+const uuidPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const categoryView = (row) => ({ id: row.id, name: row.name, projectCount: row.projects?.[0]?.count ?? 0 });
+function categoryName(req, res) {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim().replace(/\s+/g, ' ') : '';
+  if (name && name.length <= categoryNameMax) return name;
+  fail(res, 400, name ? `Category name must be ${categoryNameMax} characters or fewer` : 'Category name is required');
+  return null;
+}
+
+router.get('/categories', async (req, res) => {
+  const { data, error } = await supabase.from('categories').select('id,name,projects(count)').order('name');
+  if (error) return fail(res, 500, 'Could not load categories');
+  res.json({ data: data.map(categoryView) });
+});
+
+router.post('/categories', async (req, res) => {
+  const name = categoryName(req, res);
+  if (!name) return;
+  const { data, error } = await supabase.from('categories').insert({ name }).select('id,name').maybeSingle();
+  if (error?.code === '23505') return fail(res, 409, 'There is already a category with that name');
+  if (error) return fail(res, 500, 'Could not add category');
+  const log = await audit(req.user.id, 'create_category', 'category', data.id, { name });
+  if (log.error) console.error('Could not record create_category in the audit log');
+  res.status(201).json({ data: categoryView(data) });
+});
+
+router.patch('/categories/:categoryId', async (req, res) => {
+  const name = categoryName(req, res);
+  if (!name) return;
+  const id = req.params.categoryId;
+  if (!uuidPattern.test(id)) return fail(res, 404, 'Category not found');
+  const { data: before, error: lookupError } = await supabase.from('categories').select('name').eq('id', id).maybeSingle();
+  if (lookupError) return fail(res, 500, 'Could not update category');
+  if (!before) return fail(res, 404, 'Category not found');
+  const { data, error } = await supabase.from('categories').update({ name }).eq('id', id).select('id,name,projects(count)').maybeSingle();
+  if (error?.code === '23505') return fail(res, 409, 'There is already a category with that name');
+  if (error) return fail(res, 500, 'Could not update category');
+  if (!data) return fail(res, 404, 'Category not found');
+  const log = await audit(req.user.id, 'rename_category', 'category', id, { from: before.name, to: name });
+  if (log.error) console.error('Could not record rename_category in the audit log');
+  res.json({ data: categoryView(data) });
+});
+
 export default router;

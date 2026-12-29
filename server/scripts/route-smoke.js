@@ -18,6 +18,7 @@ let server;
 let schoolId;
 let projectIds = [];
 let categoryId;
+const extraCategoryIds = [];
 
 function record(name, ok, detail = '') {
   checks.push({ name, ok, detail });
@@ -312,6 +313,21 @@ try {
   const note={subjectType:'school',subjectId:schoolId,kind:'call',body:'Complete note test'};
   const savedNote=await request('POST','/admin/notes',{token:adminToken,body:note});
   if(savedNote.status===201)expect('admin note done update',await request('PATCH',`/admin/notes/${savedNote.json.data.id}`,{token:adminToken,body:{isDone:true}}),200);
+  // Categories: list with project counts, add, rename, and the refusals.
+  const adminCategories = await request('GET','/admin/categories',{token:adminToken});
+  expect('admin categories list counts projects',adminCategories,200,(r)=>r.json.data.find((c)=>c.id===categoryId)?.projectCount>0);
+  const newCategory = await request('POST','/admin/categories',{token:adminToken,body:{name:`  Route   Added ${tag} `}});
+  if(newCategory.status===201)extraCategoryIds.push(newCategory.json.data.id);
+  expect('admin category create tidies spaces',newCategory,201,(r)=>r.json.data.name===`Route Added ${tag}`&&r.json.data.projectCount===0);
+  expect('admin category create refuses same name in another case',await request('POST','/admin/categories',{token:adminToken,body:{name:`ROUTE ADDED ${tag}`}}),409);
+  expect('admin category create requires a name',await request('POST','/admin/categories',{token:adminToken,body:{name:'  '}}),400);
+  expect('admin category create refuses a long name',await request('POST','/admin/categories',{token:adminToken,body:{name:'x'.repeat(41)}}),400);
+  const renamePath=`/admin/categories/${extraCategoryIds[0]}`;
+  expect('admin category rename',await request('PATCH',renamePath,{token:adminToken,body:{name:`Route Renamed ${tag}`}}),200,(r)=>r.json.data.name===`Route Renamed ${tag}`);
+  expect('renamed category is public',await request('GET','/public/categories'),200,(r)=>r.json.data.some((c)=>c.name===`Route Renamed ${tag}`));
+  expect('admin category rename refuses a taken name',await request('PATCH',renamePath,{token:adminToken,body:{name:`route test category ${tag}`}}),409);
+  expect('admin category rename unknown id',await request('PATCH','/admin/categories/00000000-0000-0000-0000-000000000000',{token:adminToken,body:{name:'Nope'}}),404);
+  expect('admin category rename malformed id',await request('PATCH','/admin/categories/nope',{token:adminToken,body:{name:'Nope'}}),404);
   expect('admin resend receipt without provider',await request('POST',`/admin/transactions/${anonId}/resend-receipt`,{token:adminToken,body:{}}),200);
   const withdrawal=await request('POST','/schools/me/change-requests',{token:schoolToken,body:{address:'Withdraw this test address'}});
   if(withdrawal.status===201)expect('school pending change request withdrawal',await request('DELETE',`/schools/me/change-requests/${withdrawal.json.data.requestId}`,{token:schoolToken}),200);
@@ -364,7 +380,7 @@ try {
 
   const schoolProtected=[['GET','/schools/me'],['PATCH','/schools/me'],['GET','/schools/me/verification-status'],['POST','/schools/me/documents'],['POST','/schools/me/logo'],['GET','/schools/me/dashboard'],['GET','/schools/me/projects'],['POST','/schools/me/projects'],['GET',`/schools/me/projects/${draftId}`],['PATCH',`/schools/me/projects/${draftId}`],['PUT',`/schools/me/projects/${draftId}/budget-items`],['POST',`/schools/me/projects/${draftId}/submit`],['POST',`/schools/me/projects/${draftId}/media`],['DELETE',`/schools/me/projects/${draftId}/media/00000000-0000-0000-0000-000000000000`],['GET',`/schools/me/projects/${anonymousProject}/updates`],['POST',`/schools/me/projects/${anonymousProject}/updates`],['POST',`/schools/me/projects/${anonymousProject}/updates/media`],['GET',`/schools/me/projects/${anonymousProject}/donors`],['GET','/schools/me/donations'],['GET','/schools/me/donors'],['GET','/schools/me/inbox'],['GET','/schools/me/inbox/to-email-count'],['GET','/schools/me/inbox/unread-count'],['GET',`/schools/me/inbox/${anonId}`],['PATCH',`/schools/me/inbox/${anonId}/read`],['POST',`/schools/me/inbox/${anonId}/emails`],['GET',`/schools/me/inbox/${anonId}/receipt.pdf`],['POST',`/schools/me/contributions/${anonId}/mark-received`],['POST',`/schools/me/contributions/${anonId}/cancel`],['POST','/schools/me/change-requests'],['DELETE','/schools/me/change-requests/00000000-0000-0000-0000-000000000000']];
   for(const [method,path] of schoolProtected){expect(`missing token ${method} ${path}`,await request(method,path),401);expect(`wrong role ${method} ${path}`,await request(method,path,{token:adminToken}),403);}
-  const adminProtected=[['GET','/admin/stats'],['GET','/admin/attention'],['GET','/admin/schools'],['GET',`/admin/schools/${schoolId}`],['GET',`/admin/school-documents/${docsResponse[0].id}/url`],['PATCH',`/admin/school-documents/${docsResponse[0].id}`],['POST',`/admin/schools/${schoolId}/approve`],['POST',`/admin/schools/${schoolId}/request-changes`],['POST',`/admin/schools/${schoolId}/decline`],['GET','/admin/school-change-requests'],['POST','/admin/school-change-requests/00000000-0000-0000-0000-000000000000'],['GET','/admin/projects'],['GET',`/admin/projects/${draftId}`],['PUT',`/admin/projects/${draftId}/review`],['POST',`/admin/projects/${draftId}/approve`],['POST',`/admin/projects/${draftId}/request-edits`],['POST',`/admin/projects/${draftId}/decline`],['GET','/admin/transactions'],['GET',`/admin/transactions/${anonId}`],['POST',`/admin/transactions/${anonId}/mark-received`],['POST',`/admin/transactions/${anonId}/cancel`],['POST',`/admin/transactions/${anonId}/resend-receipt`],['GET','/admin/notes'],['POST','/admin/notes'],['GET','/admin/note-subjects'],['PATCH','/admin/notes/00000000-0000-0000-0000-000000000000']];
+  const adminProtected=[['GET','/admin/categories'],['POST','/admin/categories'],['PATCH',`/admin/categories/${categoryId}`],['GET','/admin/stats'],['GET','/admin/attention'],['GET','/admin/schools'],['GET',`/admin/schools/${schoolId}`],['GET',`/admin/school-documents/${docsResponse[0].id}/url`],['PATCH',`/admin/school-documents/${docsResponse[0].id}`],['POST',`/admin/schools/${schoolId}/approve`],['POST',`/admin/schools/${schoolId}/request-changes`],['POST',`/admin/schools/${schoolId}/decline`],['GET','/admin/school-change-requests'],['POST','/admin/school-change-requests/00000000-0000-0000-0000-000000000000'],['GET','/admin/projects'],['GET',`/admin/projects/${draftId}`],['PUT',`/admin/projects/${draftId}/review`],['POST',`/admin/projects/${draftId}/approve`],['POST',`/admin/projects/${draftId}/request-edits`],['POST',`/admin/projects/${draftId}/decline`],['GET','/admin/transactions'],['GET',`/admin/transactions/${anonId}`],['POST',`/admin/transactions/${anonId}/mark-received`],['POST',`/admin/transactions/${anonId}/cancel`],['POST',`/admin/transactions/${anonId}/resend-receipt`],['GET','/admin/notes'],['POST','/admin/notes'],['GET','/admin/note-subjects'],['PATCH','/admin/notes/00000000-0000-0000-0000-000000000000']];
   for(const [method,path] of adminProtected){expect(`missing token ${method} ${path}`,await request(method,path),401);expect(`wrong role ${method} ${path}`,await request(method,path,{token:schoolToken}),403);}
 } catch (error) {
   record('test harness exception', false, error.message);
@@ -391,6 +407,7 @@ try {
     if (accounts.length) await cleanup('audit log', () => supabase.from('audit_log').delete().in('actor_id', accounts.map((a) => a.id)));
     if (projectIds.length) await cleanup('projects', () => supabase.from('projects').delete().in('id', projectIds));
     if (schoolIds.length) await cleanup('schools', () => supabase.from('schools').delete().in('id', schoolIds));
+    if (extraCategoryIds.length) await cleanup('added categories', () => supabase.from('categories').delete().in('id', extraCategoryIds));
     if (categoryId) await cleanup('category', () => supabase.from('categories').delete().eq('id', categoryId));
   }
   for (const account of accounts) {
