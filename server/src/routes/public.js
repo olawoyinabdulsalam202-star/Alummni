@@ -1,10 +1,9 @@
 import { Router } from 'express';
 import { supabase } from '../supabase.js';
+import { budgetLine, daysLeft, money } from '../lib/projects.js';
 
 const router = Router();
 const fail = (res, status, message) => res.status(status).json({ error: { message } });
-const money = (value) => Number(value || 0) / 100;
-const daysLeft = (date) => date ? Math.max(0, Math.ceil((new Date(`${date}T23:59:59Z`) - Date.now()) / 86400000)) : null;
 const plain = (value = '') => value.replace(/<[^>]*>/g, '').replace(/!?(\[([^\]]*)\])\([^)]*\)/g, '$2').replace(/[*_`>#~-]/g, '').replace(/\s+/g, ' ').trim();
 const visible = (row) => row.visibility === 'anonymous' ? 'Anonymous Supporter' : row.full_name;
 const publicPath = (bucket, path) => supabase.storage.from(bucket).getPublicUrl(path).data.publicUrl;
@@ -89,7 +88,7 @@ async function projectDetail(req, res, bySlug) {
   if (!project || !['active', 'completed'].includes(project.status)) return fail(res, 404, 'Project not found');
   const [{ data: media, error: mediaError }, { data: totals, error: totalsError }] = await Promise.all([
     supabase.from('project_media').select('id, storage_path, type').eq('project_id', project.id).order('sort_order'),
-    supabase.from('project_totals').select('total_received, donor_count').eq('project_id', project.id).maybeSingle(),
+    supabase.from('project_totals').select('total_received, total_pledged, donor_count').eq('project_id', project.id).maybeSingle(),
   ]);
   if (mediaError || totalsError) return fail(res, 500, 'Could not load project');
   const school = project.schools;
@@ -112,15 +111,15 @@ async function projectDetail(req, res, bySlug) {
     id: project.id, slug: project.slug, title: project.title, headline: project.headline || project.title,
     school: { id: school.id, name: school.name, isVerified: Boolean(school.verified_at), pupilCount: school.pupil_count, kind: school.kind, graduationSets },
     schoolName: school.name, location: [school.city, school.address].filter(Boolean).join(', '),
-    story: project.story_title || project.title, pitch: project.pitch, pitchFormat: 'markdown',
+    story: project.pitch, pitch: project.pitch, pitchFormat: 'markdown',
     media: media.map((item) => ({ id: item.id, url: publicPath('project-media', item.storage_path), type: item.type })),
-    targetAmount: money(project.target_amount), totalRaised, donorCount: Number(totals?.donor_count || 0),
+    targetAmount: money(project.target_amount), totalRaised, amountRemaining: Math.max(0, money(project.target_amount) - totalRaised - money(totals?.total_pledged)), donorCount: Number(totals?.donor_count || 0),
     endDate: project.target_completion_date, daysLeft: daysLeft(project.target_completion_date), status: project.status,
     categoryId: project.category_id, categoryName: project.categories?.name, priority: project.priority,
     storyTitle: project.story_title, tagline: project.tagline, impact: project.impact,
     launchedAt: project.published_at, budgetReviewedAt: project.budget_reviewed_at,
     budgetDocument,
-    budgetItems: budget.map((item) => ({ item: item.item, quantity: Number(item.quantity), unitCost: money(item.unit_cost), lineTotal: money(Number(item.quantity) * Number(item.unit_cost)) })),
+    budgetItems: budget.map(budgetLine),
   } });
 }
 router.get('/projects/slug/:slug', (req, res) => projectDetail(req, res, true));
@@ -129,7 +128,7 @@ router.get('/projects/:projectId', (req, res) => projectDetail(req, res, false))
 router.get('/projects/:projectId/budget-items', async (req, res) => {
   const { data, error } = await supabase.from('budget_items').select('item, quantity, unit_cost').eq('project_id', req.params.projectId);
   if (error) return fail(res, 500, 'Could not load budget items');
-  res.json({ data: data.map((row) => ({ item: row.item, quantity: Number(row.quantity), unitCost: money(row.unit_cost), lineTotal: money(Number(row.quantity) * Number(row.unit_cost)) })) });
+  res.json({ data: data.map(budgetLine) });
 });
 
 router.get('/projects/:projectId/updates', async (req, res) => {
@@ -138,23 +137,25 @@ router.get('/projects/:projectId/updates', async (req, res) => {
   if (!project) return fail(res, 404, 'Project not found');
   const { data, error } = await supabase.from('project_updates').select('id, note, quick_status, published_at, author_id, project_update_media(id, storage_path, type), profiles(full_name, role)').eq('project_id', req.params.projectId).order('published_at', { ascending: false });
   if (error) return fail(res, 500, 'Could not load updates');
-  res.json({ data: data.map((row) => ({ id: row.id, title: project.title, note: row.note, status: row.quick_status, publishedAt: row.published_at, media: (row.project_update_media || []).map((item) => ({ id: item.id, url: publicPath('project-media', item.storage_path), type: item.type })), ...((row.profiles?.full_name || project.schools.contact_name) ? { authorName: row.profiles?.full_name || project.schools.contact_name } : {}), ...((row.profiles?.role || project.schools.contact_role) ? { authorRole: row.profiles?.role || project.schools.contact_role } : {}) })) });
+  res.json({ data: data.map((row) => ({ id: row.id, title: project.title, note: row.note, status: row.quick_status, publishedAt: row.published_at, media: (row.project_update_media || []).map((item) => ({ id: item.id, url: publicPath('project-media', item.storage_path), type: item.type })), ...((row.profiles?.full_name || project.schools.contact_name) ? { authorName: row.profiles?.full_name || project.schools.contact_name } : {}), ...(project.schools.contact_role ? { authorRole: project.schools.contact_role } : {}) })) });
 });
 
 router.get('/projects/:projectId/supporters', async (req, res) => {
   const { data, error } = await supabase.from('contributions').select('full_name, visibility, amount, created_at, graduation_sets(label)').eq('project_id', req.params.projectId).eq('status', 'received').order('created_at', { ascending: false });
   if (error) return fail(res, 500, 'Could not load supporters');
-  res.json({ data: data.map((row) => ({ displayName: visible(row), ...(row.visibility === 'public' ? { affiliation: row.graduation_sets?.label || null } : {}), amount: money(row.amount), createdAt: row.created_at })) });
+  res.json({ data: data.map((row) => ({ displayName: visible(row), affiliation: row.visibility === 'public' ? row.graduation_sets?.label || null : null, amount: money(row.amount), createdAt: row.created_at })) });
 });
 
 router.get('/projects/:projectId/contribution-summary', async (req, res) => {
   const { data: project, error } = await supabase.from('projects').select('id, title, target_amount, school_id, schools(id, name, verified_at)').eq('id', req.params.projectId).maybeSingle();
   if (error) return fail(res, 500, 'Could not load contribution summary');
   if (!project) return fail(res, 404, 'Project not found');
-  const { data: total, error: totalError } = await supabase.from('project_totals').select('total_received').eq('project_id', project.id).maybeSingle();
+  const { data: total, error: totalError } = await supabase.from('project_totals').select('total_received, total_pledged').eq('project_id', project.id).maybeSingle();
   if (totalError) return fail(res, 500, 'Could not load contribution summary');
   const targetAmount = money(project.target_amount); const totalRaised = money(total?.total_received);
-  res.json({ data: { title: project.title, schoolName: project.schools.name, isSchoolVerified: Boolean(project.schools.verified_at), percentFunded: targetAmount ? Math.round(totalRaised / targetAmount * 100) : 0, amountRemaining: Math.max(0, targetAmount - totalRaised), minimumAmount: Math.min(500, Math.max(1, targetAmount - totalRaised)) } });
+  // Money already pledged can't be pledged again (create_pledge_if_available).
+  const amountRemaining = Math.max(0, targetAmount - totalRaised - money(total?.total_pledged));
+  res.json({ data: { title: project.title, schoolName: project.schools.name, isSchoolVerified: Boolean(project.schools.verified_at), percentFunded: targetAmount ? Math.round(totalRaised / targetAmount * 100) : 0, amountRemaining, minimumAmount: Math.min(500, amountRemaining) } });
 });
 
 router.post('/projects/:projectId/shares', async (req, res) => {

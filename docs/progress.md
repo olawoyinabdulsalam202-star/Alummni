@@ -1,6 +1,13 @@
 # Alumni Fund backend progress
 
-Updated 24 December 2026.
+Updated 29 December 2026.
+
+## Replies aligned with the web and admin apps
+
+- Replies now use the formats agreed in the frontend repo's `docs/api-document-changes.md` (items 6 to 49). Older field names are kept beside the new ones where they were only renamed (`unitCost` and `cost`, `fullName` and `name`, `messages` and `emails`).
+- Changed shape: `/admin/attention` returns counts, `/admin/notes` returns an array with `subjectName` and `authorName`, `project.category` on `/admin/projects/:projectId` is the name, a pledge's `receipt.status` is the pledge's status, and a public project's `story` is the pitch.
+- Fixed: the review note reaches the school when no tick was saved first; review ticks save one at a time; `donorCount` on the school dashboard; "to email" means pledges the school hasn't emailed; the donor search; registration's three documents in one upload; `amountRemaining` leaves out money already pledged.
+- `npm run test:routes` checks each of these ("format:" lines). Its independent sections now run at the same time.
 
 ## Admin two-step sign-in
 

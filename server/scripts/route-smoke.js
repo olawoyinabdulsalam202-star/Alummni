@@ -40,6 +40,11 @@ function expect(name, result, status, inspect) {
   record(name, ok, `HTTP ${result.status}, expected ${status}`);
   return result;
 }
+// Runs checks that don't depend on each other a few at a time.
+async function pool(items, run, size = 8) {
+  const queue = [...items];
+  await Promise.all(Array.from({ length: size }, async () => { while (queue.length) await run(queue.shift()); }));
+}
 async function cleanup(name, operation) {
   try {
     const result = await operation();
@@ -134,7 +139,7 @@ try {
   const anonymousProject = await makeProject(schoolToken, `Anonymous Test ${tag}`, 1000000, 'active');
   const racingProject = await makeProject(schoolToken, `Race Test ${tag}`, 100, 'active');
   const tenWayProject = await makeProject(schoolToken, `Ten Way Race ${tag}`, 100, 'active');
-  for (let index = 0; index < 13; index += 1) await makeProject(schoolToken, `Paging ${tag} ${index}`, 1000, 'active');
+  await pool(Array.from({ length: 13 }, (_, index) => index), (index) => makeProject(schoolToken, `Paging ${tag} ${index}`, 1000, 'active'), 5);
 
   const publicCases = [
     ['GET', '/health', 200], ['GET', '/public/stats', 200], ['GET', '/public/categories', 200],
@@ -144,7 +149,7 @@ try {
     ['GET', `/public/projects/${anonymousProject}/budget-items`, 200], ['GET', `/public/projects/${anonymousProject}/updates`, 200],
     ['GET', `/public/projects/${anonymousProject}/supporters`, 200], ['GET', `/public/projects/${anonymousProject}/contribution-summary`, 200],
   ];
-  for (const [method, path, status] of publicCases) expect(`public ${method} ${path.split('?')[0]}`, await request(method, path), status);
+  await pool(publicCases, async ([method, path, status]) => expect(`public ${method} ${path.split('?')[0]}`, await request(method, path), status));
   const page = await request('GET', '/public/projects?page=1&pageSize=1');
   record('pageSize one-item page', page.status === 200 && page.json.data.items.length <= 1 && page.json.data.page === 1);
   const encodedCategory = encodeURIComponent(`Route Test Category ${tag}`);
@@ -168,6 +173,7 @@ try {
   record('anonymous create response masks name/email', !anon.text.includes(anonymousName) && !anon.text.includes(anonymousEmail) && anon.json.data.receipt.visibleAs === 'Anonymous Supporter');
   const anonId = anon.json.data.contributionId;
   const anonRef = anon.json.data.reference;
+  expect('contribution summary leaves out money already pledged', await request('GET', `/public/projects/${anonymousProject}/contribution-summary`), 200, (r) => r.json.data.amountRemaining === 999500 && r.json.data.minimumAmount === 500);
   const receipt = await request('GET', `/contributions/${anonRef}/receipt`);
   expect('receipt JSON', receipt, 200);
   record('anonymous receipt hides dedication, name and email', receipt.json.data.visibleAs === 'Anonymous Supporter' && receipt.json.data.dedication === null && !receipt.text.includes(anonymousName) && !receipt.text.includes(anonymousEmail));
@@ -210,7 +216,7 @@ try {
   expect('school missing token', await request('GET', '/schools/me'), 401);
   expect('admin missing token', await request('GET', '/admin/stats'), 401);
 
-  for (const [method, path] of [['GET','/schools/me'],['GET','/schools/me/verification-status'],['GET','/schools/me/dashboard'],['GET','/schools/me/projects'],['GET','/schools/me/donations'],['GET','/schools/me/donors'],['GET','/schools/me/inbox/to-email-count'],['GET','/schools/me/inbox/unread-count']]) expect(`school ${method} ${path}`, await request(method,path,{token:schoolToken}),200);
+  await pool([['GET','/schools/me'],['GET','/schools/me/verification-status'],['GET','/schools/me/dashboard'],['GET','/schools/me/projects'],['GET','/schools/me/donations'],['GET','/schools/me/donors'],['GET','/schools/me/inbox/to-email-count'],['GET','/schools/me/inbox/unread-count']], async ([method, path]) => expect(`school ${method} ${path}`, await request(method,path,{token:schoolToken}),200));
   expect('graduation range patch', await request('PATCH','/schools/me',{token:schoolToken,body:{firstSetYear:1994,lastSetYear:2004}}),200);
   expect('graduation range bad input', await request('PATCH','/schools/me',{token:schoolToken,body:{firstSetYear:2005,lastSetYear:1994}}),400);
   expect('school document bad input', await request('POST','/schools/me/documents',{token:schoolToken,form:new FormData()}),400);
@@ -218,101 +224,181 @@ try {
   const logoForm=new FormData();logoForm.set('file',new Blob(['test image'],{type:'image/png'}),'logo.png');
   expect('school logo success',await request('POST','/schools/me/logo',{token:schoolToken,form:logoForm}),200);
 
-  const registrationEmail=`codex-register-${tag}@example.invalid`;
-  const registered=await request('POST','/auth/schools/register',{body:{schoolType:'private',name:`Registered Test ${tag}`,username:`registered_${tag}`,email:registrationEmail,phone:`+234803${tag.slice(0,7)}`,registrationNumber:`REG-${tag}`,address:'Test Address',password:`T!${randomUUID()}aA9`,contactPersonName:'Test Contact',contactPersonRole:'Bursar'}});
-  expect('school registration success',registered,201);
-  if(registered.status===201){const userResult=await auth.auth.getUser(registered.json.data.session.access_token);if(userResult.data.user){accounts.push({id:userResult.data.user.id,email:registrationEmail});const {data:registeredSchool}=await supabase.from('schools').select('id').eq('owner_id',userResult.data.user.id).maybeSingle();if(registeredSchool)additionalSchoolIds.push(registeredSchool.id);}}
+  // These sections don't depend on each other, so they run at the same time.
+  let changeRequest, docsResponse, draftId, editProjectId, cancelProject;
+  const sections = await Promise.allSettled([
+    // registration
+    async () => {
+    const registrationEmail=`codex-register-${tag}@example.invalid`;
+    const registered=await request('POST','/auth/schools/register',{body:{schoolType:'private',name:`Registered Test ${tag}`,username:`registered_${tag}`,email:registrationEmail,phone:`+234803${tag.slice(0,7)}`,registrationNumber:`REG-${tag}`,address:'Test Address',password:`T!${randomUUID()}aA9`,contactPersonName:'Test Contact',contactPersonRole:'Bursar'}});
+    expect('school registration success',registered,201);
+    if(registered.status===201){const userResult=await auth.auth.getUser(registered.json.data.session.access_token);if(userResult.data.user){accounts.push({id:userResult.data.user.id,email:registrationEmail});const {data:registeredSchool}=await supabase.from('schools').select('id').eq('owner_id',userResult.data.user.id).maybeSingle();if(registeredSchool)additionalSchoolIds.push(registeredSchool.id);}}
+    },
+    // change requests
+    async () => {
+    changeRequest = await request('POST','/schools/me/change-requests',{token:schoolToken,body:{name:`Renamed Route School ${tag}`,reason:'Test school name change'}});
+    expect('school change request create',changeRequest,201);
+    expect('admin change request list',await request('GET','/admin/school-change-requests',{token:adminToken}),200);
+    expect('admin change request approve',await request('POST',`/admin/school-change-requests/${changeRequest.json.data.requestId}`,{token:adminToken,body:{decision:'approve'}}),200);
+    const rejectedChange=await request('POST','/schools/me/change-requests',{token:schoolToken,body:{address:'Rejected test address'}});
+    if(rejectedChange.status===201)expect('admin change request reject',await request('POST',`/admin/school-change-requests/${rejectedChange.json.data.requestId}`,{token:adminToken,body:{decision:'reject',note:'Reject test'}}),200);
+    },
+    // documents and school decisions
+    async () => {
+    const missingDocs = await request('POST',`/admin/schools/${schoolId}/approve`,{token:adminToken,body:{}});
+    record('school approval names missing document kinds',missingDocs.status===409&&['registration_certificate','accreditation','proof_of_address'].every((kind)=>missingDocs.text.includes(kind)));
 
-  const changeRequest = await request('POST','/schools/me/change-requests',{token:schoolToken,body:{name:`Renamed Route School ${tag}`,reason:'Test school name change'}});
-  expect('school change request create',changeRequest,201);
-  expect('admin change request list',await request('GET','/admin/school-change-requests',{token:adminToken}),200);
-  expect('admin change request approve',await request('POST',`/admin/school-change-requests/${changeRequest.json.data.requestId}`,{token:adminToken,body:{decision:'approve'}}),200);
-  const rejectedChange=await request('POST','/schools/me/change-requests',{token:schoolToken,body:{address:'Rejected test address'}});
-  if(rejectedChange.status===201)expect('admin change request reject',await request('POST',`/admin/school-change-requests/${rejectedChange.json.data.requestId}`,{token:adminToken,body:{decision:'reject',note:'Reject test'}}),200);
+    docsResponse = [];
+    for (const docType of ['registration_certificate','accreditation','proof_of_address']) {
+      const form = new FormData(); form.set('docType',docType); form.set('files',new Blob(['%PDF-1.4 test'],{type:'application/pdf'}),`${docType}.pdf`);
+      const result = await request('POST','/schools/me/documents',{token:schoolToken,form});
+      expect(`upload ${docType}`,result,201);
+      docsResponse.push(result.json.data[0]);
+    }
+    const schoolAdminDetail = await request('GET',`/admin/schools/${schoolId}`,{token:adminToken}); expect('admin school detail',schoolAdminDetail,200);
+    for (const document of docsResponse) {
+      expect('admin document signed URL',await request('GET',`/admin/school-documents/${document.id}/url`,{token:adminToken}),200);
+      expect('admin document validity rejects non-boolean',await request('PATCH',`/admin/school-documents/${document.id}`,{token:adminToken,body:{isValid:'true'}}),400);
+      expect('admin document valid update',await request('PATCH',`/admin/school-documents/${document.id}`,{token:adminToken,body:{isValid:true}}),200);
+    }
+    expect('admin school approval after valid documents',await request('POST',`/admin/schools/${schoolId}/approve`,{token:adminToken,body:{}}),200);
+    expect('admin school request changes',await request('POST',`/admin/schools/${schoolId}/request-changes`,{token:adminToken,body:{note:'Please review updated details'}}),200);
+    expect('admin school decline',await request('POST',`/admin/schools/${schoolId}/decline`,{token:adminToken,body:{reason:'Test decline'}}),200);
+    },
+    // project review
+    async () => {
+    draftId = await makeProject(schoolToken,`Submit Project ${tag}`,1000);
+    expect('school project list',await request('GET','/schools/me/projects',{token:schoolToken}),200);
+    const draftDetail = await request('GET',`/schools/me/projects/${draftId}`,{token:schoolToken}); expect('school project detail',draftDetail,200);
+    record('Markdown pitch strips HTML and unsafe links',!draftDetail.text.includes('<script>')&&!draftDetail.text.includes('javascript:')&&draftDetail.text.includes('https://example.com'));
+    expect('school project patch',await request('PATCH',`/schools/me/projects/${draftId}`,{token:schoolToken,body:{headline:'Updated headline'}}),200);
+    expect('school project patch rejects unknown key',await request('PATCH',`/schools/me/projects/${draftId}`,{token:schoolToken,body:{unknownField:'x'}}),400);
+    expect('school budget rejects invalid lines',await request('PUT',`/schools/me/projects/${draftId}/budget-items`,{token:schoolToken,body:[{item:'bad',quantity:0,unitCost:-1}]}),400);
+    expect('school submit rejects empty budget',await request('POST',`/schools/me/projects/${draftId}/submit`,{token:schoolToken,body:{}}),400);
+    expect('school budget items save',await request('PUT',`/schools/me/projects/${draftId}/budget-items`,{token:schoolToken,body:[{item:'Test item',quantity:2,unitCost:500}]}),200);
+    const projectMediaForm = new FormData(); projectMediaForm.set('files',new Blob(['image'],{type:'image/png'}),'project.png');
+    const projectMediaResult = await request('POST',`/schools/me/projects/${draftId}/media`,{token:schoolToken,form:projectMediaForm});
+    expect('project media upload',projectMediaResult,201);
+    if(projectMediaResult.status===201)expect('project media delete',await request('DELETE',`/schools/me/projects/${draftId}/media/${projectMediaResult.json.data[0].id}`,{token:schoolToken}),200);
+    expect('school project submit',await request('POST',`/schools/me/projects/${draftId}/submit`,{token:schoolToken,body:{}}),200);
+    expect('submitted project edit refused',await request('PATCH',`/schools/me/projects/${draftId}`,{token:schoolToken,body:{title:'No'}}),409);
+    expect('admin projects list',await request('GET','/admin/projects?status=pending_review',{token:adminToken}),200);
+    expect('admin project detail',await request('GET',`/admin/projects/${draftId}`,{token:adminToken}),200);
+    const checks = Object.fromEntries(['costsReasonable','totalMatchesTarget','pitchClear','mediaQuality','noMisleadingClaims','completionDateRealistic','schoolInGoodStanding'].map((key)=>[key,true]));
+    expect('admin review rejects a check that is not true or false',await request('PUT',`/admin/projects/${draftId}/review`,{token:adminToken,body:{checks:{pitchClear:'yes'}}}),400);
+    expect('admin review saves one tick at a time',await request('PUT',`/admin/projects/${draftId}/review`,{token:adminToken,body:{checks:{pitchClear:true},note:''}}),200,(r)=>r.json.data.checks.pitchClear===true&&r.json.data.checks.mediaQuality===false);
+    expect('admin approval refused until every check is ticked',await request('POST',`/admin/projects/${draftId}/approve`,{token:adminToken,body:{}}),409);
+    expect('admin project review',await request('PUT',`/admin/projects/${draftId}/review`,{token:adminToken,body:{checks,note:'Reviewed'}}),200);
+    expect('admin project approval',await request('POST',`/admin/projects/${draftId}/approve`,{token:adminToken,body:{}}),200);
+    editProjectId=await makeProject(schoolToken,`Edits Project ${tag}`,1000);
+    await supabase.from('projects').update({status:'pending_review'}).eq('id',editProjectId);
+    expect('admin request project edits',await request('POST',`/admin/projects/${editProjectId}/request-edits`,{token:adminToken,body:{note:'Please revise'}}),200);
+    const declinedProjectId=await makeProject(schoolToken,`Decline Project ${tag}`,1000);
+    expect('admin decline project',await request('POST',`/admin/projects/${declinedProjectId}/decline`,{token:adminToken,body:{reason:'Test decline'}}),200);
+    },
+    // updates
+    async () => {
+    const mediaForm = new FormData(); mediaForm.set('files',new Blob(['image'],{type:'image/png'}),'proof.png');
+    const uploadedUpdateMedia=await request('POST',`/schools/me/projects/${anonymousProject}/updates/media`,{token:schoolToken,form:mediaForm});
+    expect('school project update media upload',uploadedUpdateMedia,201);
+    const updateResult = await request('POST',`/schools/me/projects/${anonymousProject}/updates`,{token:schoolToken,body:{quickStatus:'work_started',note:'Test update',mediaIds:uploadedUpdateMedia.json.data.map((m)=>m.id)}});
+    expect('school project update create and media association',updateResult,201);
+    expect('school update list',await request('GET',`/schools/me/projects/${anonymousProject}/updates`,{token:schoolToken}),200);
+    expect('public update list',await request('GET',`/public/projects/${anonymousProject}/updates`),200);
+    expect('public update media appears',await request('GET',`/public/projects/${anonymousProject}/updates`),200,(r)=>r.json.data.some((u)=>u.media?.length));
+    },
+    // donations and inbox
+    async () => {
+    const anonymousDonations = await request('GET','/schools/me/donations',{token:schoolToken});
+    record('school donation list masks anonymous name/email',anonymousDonations.status===200&&!anonymousDonations.text.includes(anonymousName)&&!anonymousDonations.text.includes(anonymousEmail));
+    const schoolProjectDonors=await request('GET',`/schools/me/projects/${anonymousProject}/donors`,{token:schoolToken});
+    record('school project donors mask anonymous name/email',schoolProjectDonors.status===200&&!schoolProjectDonors.text.includes(anonymousName)&&!schoolProjectDonors.text.includes(anonymousEmail));
+    expect('school inbox email filter',await request('GET','/schools/me/inbox?toEmail=true',{token:schoolToken}),200);
+    expect('school inbox read',await request('PATCH',`/schools/me/inbox/${anonId}/read`,{token:schoolToken,body:{}}),200);
+    expect('school inbox email',await request('POST',`/schools/me/inbox/${anonId}/emails`,{token:schoolToken,body:{subject:'Test',body:'Test message'}}),201);
+    const schoolPdf = await request('GET',`/schools/me/inbox/${anonId}/receipt.pdf`,{token:schoolToken,binary:true});
+    record('school receipt PDF',schoolPdf.status===200&&schoolPdf.contentType?.includes('application/pdf'));
+    },
+    // receiving and cancelling
+    async () => {
+    if (racingContribution) expect('admin transaction mark received requires note',await request('POST',`/admin/transactions/${racingContribution}/mark-received`,{token:adminToken,body:{receivedAt:new Date().toISOString(),note:'  '}}),400);
+    if (racingContribution) expect('admin transaction mark received',await request('POST',`/admin/transactions/${racingContribution}/mark-received`,{token:adminToken,body:{receivedAt:new Date().toISOString(),note:'Test received'}}),200);
+    expect('school contribution cancellation',await request('POST',`/schools/me/contributions/${anonId}/cancel`,{token:schoolToken,body:{reason:'Already received'}}),409);
+    const {data:createdCancelProject,error:cancelProjectError}=await supabase.from('projects').insert({school_id:schoolId,slug:`cancel-${tag}`,title:'Cancel test',category_id:categoryId,pitch:'Test',target_amount:1000000,status:'active'}).select('id').maybeSingle();
+    if(cancelProjectError) throw new Error('Could not create cancellation fixture'); cancelProject=createdCancelProject; projectIds.push(cancelProject.id);
+    const cancelPledge=await request('POST','/contributions',{body:{projectId:cancelProject.id,amount:500,visibility:'public',fullName:'Cancel donor',graduationSetId:sets[0].id,receiptEmail:`cancel-${tag}@example.invalid`}});expect('cancel pledge create',cancelPledge,201);
+    expect('school contribution cancel',await request('POST',`/schools/me/contributions/${cancelPledge.json.data.contributionId}/cancel`,{token:schoolToken,body:{reason:'Test cancellation'}}),200);
+    const adminCancelPledge=await request('POST','/contributions',{body:{projectId:cancelProject.id,amount:500,visibility:'public',fullName:'Admin cancel donor',graduationSetId:sets[0].id,receiptEmail:`admin-cancel-${tag}@example.invalid`}});expect('admin cancel pledge create',adminCancelPledge,201);
+    expect('admin contribution cancel',await request('POST',`/admin/transactions/${adminCancelPledge.json.data.contributionId}/cancel`,{token:adminToken,body:{reason:'Test admin cancellation'}}),200);
+    },
+    // admin lists, notes and categories
+    async () => {
+    await pool([['GET','/admin/stats'],['GET','/admin/attention'],['GET','/admin/schools'],['GET','/admin/transactions?page=1'],['GET','/admin/transactions?followUp=true'],['GET','/admin/notes'],['GET','/admin/notes?filter=follow_up_due'],['GET','/admin/notes?filter=done'],['GET','/admin/note-subjects?search=Route'],['GET','/admin/transactions/'+anonId]], async ([method,path]) => expect(`admin ${method} ${path}`,await request(method,path,{token:adminToken}),200));
+    const adminTransactions = await request('GET','/admin/transactions?page=1',{token:adminToken});
+    const adminSubjects = await request('GET',`/admin/note-subjects?search=${encodeURIComponent(anonymousName)}`,{token:adminToken});
+    record('admin transaction and donor subject responses omit anonymous identity',!adminTransactions.text.includes(anonymousName)&&!adminTransactions.text.includes(anonymousEmail)&&!adminSubjects.text.includes(anonymousName)&&!adminSubjects.text.includes(anonymousEmail));
+    expect('admin school list changes_requested filter',await request('GET','/admin/schools?status=changes_requested',{token:adminToken}),200);
+    expect('admin note create',await request('POST','/admin/notes',{token:adminToken,body:{subjectType:'school',subjectId:schoolId,kind:'follow_up',body:'Test followup',followUpDate:new Date().toISOString().slice(0,10)}}),201);
+    const note={subjectType:'school',subjectId:schoolId,kind:'call',body:'Complete note test'};
+    const savedNote=await request('POST','/admin/notes',{token:adminToken,body:note});
+    if(savedNote.status===201)expect('admin note done update',await request('PATCH',`/admin/notes/${savedNote.json.data.id}`,{token:adminToken,body:{isDone:true}}),200);
+    },
+  ].map((section) => section()));
+  const broken = sections.find((section) => section.status === 'rejected');
+  if (broken) throw broken.reason;
 
-  const missingDocs = await request('POST',`/admin/schools/${schoolId}/approve`,{token:adminToken,body:{}});
-  record('school approval names missing document kinds',missingDocs.status===409&&['registration_certificate','accreditation','proof_of_address'].every((kind)=>missingDocs.text.includes(kind)));
+  // Reply formats the web and admin apps rely on (docs/api-document-changes.md there).
+  const isNumber = (...values) => values.every((v) => typeof v === 'number' && Number.isFinite(v));
+  const get = (path, token) => request('GET', path, { token });
+  await Promise.all([
+    get(`/public/projects/${anonymousProject}`).then((r) => expect('format: project story is the pitch', r, 200, (r) => r.json.data.story.startsWith('**Test**') && r.json.data.amountRemaining === 999500)),
+    get(`/public/projects/${draftId}/budget-items`).then((r) => expect('format: public budget lines have cost', r, 200, (r) => r.json.data.length === 1 && r.json.data[0].cost === 500 && r.json.data[0].quantity === 2)),
+    get(`/public/projects/${anonymousProject}/updates`).then((r) => expect('format: update author is the school contact', r, 200, (r) => r.json.data[0].authorRole === 'Principal')),
+    get('/schools/me/dashboard', schoolToken).then((r) => expect('format: dashboard counts each received gift', r, 200, (r) => r.json.data.donorCount === 2)),
+    get('/schools/me/projects', schoolToken).then((r) => expect('format: project list has totals', r, 200, (r) => r.json.data.every((p) => isNumber(p.totalReceived, p.totalPledged, p.targetAmount, p.donorCount)) && r.json.data.find((p) => p.id === anonymousProject).totalReceived === 500)),
+    get(`/schools/me/projects/${anonymousProject}`, schoolToken).then((r) => expect('format: school project page', r, 200, ({ json: { data: p } }) => p.categoryId === categoryId && p.totalReceived === 500 && p.donorCount === 1 && p.updates[0].publishedAt && p.updates[0].title === p.title && p.reviewerNote === null)),
+    get(`/schools/me/projects/${editProjectId}`, schoolToken).then((r) => expect('format: school sees why edits were requested', r, 200, (r) => r.json.data.reviewerNote === 'Please revise')),
+  ]);
+  expect('format: project patch returns the project', await request('PATCH', `/schools/me/projects/${editProjectId}`, { token: schoolToken, body: { title: `Edited ${tag}` } }), 200, (r) => r.json.data.title === `Edited ${tag}` && r.json.data.categoryId === categoryId && Array.isArray(r.json.data.budgetItems));
+  expect('format: budget saves cost', await request('PUT', `/schools/me/projects/${editProjectId}/budget-items`, { token: schoolToken, body: [{ item: 'Chairs', quantity: 4, cost: 250 }] }), 200, (r) => r.json.data.items[0].cost === 250 && r.json.data.total === 1000);
+  await Promise.all([
+    get(`/schools/me/projects/${anonymousProject}/donors`, schoolToken).then((r) => expect('format: anonymous donor email is null', r, 200, (r) => r.json.data[0].isAnonymous && r.json.data[0].email === null)),
+    get('/schools/me/donors?search=race', schoolToken).then((r) => expect('format: donor search', r, 200, (r) => r.json.data.length === 1 && r.json.data[0].name === 'Race Donor')),
+    get('/schools/me/donors?search=nobody', schoolToken).then((r) => expect('format: donor search without a match', r, 200, (r) => r.json.data.length === 0)),
+  ]);
+  const threeDocs = new FormData();
+  for (const docType of ['registration_certificate', 'accreditation', 'proof_of_address']) { threeDocs.append('files', new Blob(['%PDF-1.4 test'], { type: 'application/pdf' }), `${docType}.pdf`); threeDocs.append('docType', docType); }
+  expect('format: three documents in one upload', await request('POST', '/schools/me/documents', { token: secondSchoolToken, form: threeDocs }), 201, (r) => r.json.data.length === 3 && r.json.data.every((d) => d.fileName === `${d.docType}.pdf`));
+  const changeAgain = await request('POST', '/schools/me/change-requests', { token: secondSchoolToken, body: { address: 'New test address' } });
+  expect('format: change request comes back whole', changeAgain, 201, (r) => r.json.data.status === 'pending' && r.json.data.changes[0].to === 'New test address' && r.json.data.createdAt);
+  expect('admin change request reject for the format check', await request('POST', `/admin/school-change-requests/${changeAgain.json.data.requestId}`, { token: adminToken, body: { decision: 'reject', note: 'Send proof' } }), 200);
+  expect('format: a refused change reads declined', await get('/schools/me', secondSchoolToken), 200, (r) => r.json.data.latestChangeRequest.status === 'declined' && r.json.data.latestChangeRequest.adminNote === 'Send proof');
 
-  const docsResponse = [];
-  for (const docType of ['registration_certificate','accreditation','proof_of_address']) {
-    const form = new FormData(); form.set('docType',docType); form.set('files',new Blob(['%PDF-1.4 test'],{type:'application/pdf'}),`${docType}.pdf`);
-    const result = await request('POST','/schools/me/documents',{token:schoolToken,form});
-    expect(`upload ${docType}`,result,201);
-    docsResponse.push(result.json.data[0]);
-  }
-  const schoolAdminDetail = await request('GET',`/admin/schools/${schoolId}`,{token:adminToken}); expect('admin school detail',schoolAdminDetail,200);
-  for (const document of docsResponse) {
-    expect('admin document signed URL',await request('GET',`/admin/school-documents/${document.id}/url`,{token:adminToken}),200);
-    expect('admin document validity rejects non-boolean',await request('PATCH',`/admin/school-documents/${document.id}`,{token:adminToken,body:{isValid:'true'}}),400);
-    expect('admin document valid update',await request('PATCH',`/admin/school-documents/${document.id}`,{token:adminToken,body:{isValid:true}}),200);
-  }
-  expect('admin school approval after valid documents',await request('POST',`/admin/schools/${schoolId}/approve`,{token:adminToken,body:{}}),200);
-  expect('admin school request changes',await request('POST',`/admin/schools/${schoolId}/request-changes`,{token:adminToken,body:{note:'Please review updated details'}}),200);
-  expect('admin school decline',await request('POST',`/admin/schools/${schoolId}/decline`,{token:adminToken,body:{reason:'Test decline'}}),200);
-  const draftId = await makeProject(schoolToken,`Submit Project ${tag}`,1000);
-  expect('school project list',await request('GET','/schools/me/projects',{token:schoolToken}),200);
-  const draftDetail = await request('GET',`/schools/me/projects/${draftId}`,{token:schoolToken}); expect('school project detail',draftDetail,200);
-  record('Markdown pitch strips HTML and unsafe links',!draftDetail.text.includes('<script>')&&!draftDetail.text.includes('javascript:')&&draftDetail.text.includes('https://example.com'));
-  expect('school project patch',await request('PATCH',`/schools/me/projects/${draftId}`,{token:schoolToken,body:{headline:'Updated headline'}}),200);
-  expect('school project patch rejects unknown key',await request('PATCH',`/schools/me/projects/${draftId}`,{token:schoolToken,body:{unknownField:'x'}}),400);
-  expect('school budget rejects invalid lines',await request('PUT',`/schools/me/projects/${draftId}/budget-items`,{token:schoolToken,body:[{item:'bad',quantity:0,unitCost:-1}]}),400);
-  expect('school submit rejects empty budget',await request('POST',`/schools/me/projects/${draftId}/submit`,{token:schoolToken,body:{}}),400);
-  expect('school budget items save',await request('PUT',`/schools/me/projects/${draftId}/budget-items`,{token:schoolToken,body:[{item:'Test item',quantity:2,unitCost:500}]}),200);
-  const projectMediaForm = new FormData(); projectMediaForm.set('files',new Blob(['image'],{type:'image/png'}),'project.png');
-  const projectMediaResult = await request('POST',`/schools/me/projects/${draftId}/media`,{token:schoolToken,form:projectMediaForm});
-  expect('project media upload',projectMediaResult,201);
-  if(projectMediaResult.status===201)expect('project media delete',await request('DELETE',`/schools/me/projects/${draftId}/media/${projectMediaResult.json.data[0].id}`,{token:schoolToken}),200);
-  expect('school project submit',await request('POST',`/schools/me/projects/${draftId}/submit`,{token:schoolToken,body:{}}),200);
-  expect('submitted project edit refused',await request('PATCH',`/schools/me/projects/${draftId}`,{token:schoolToken,body:{title:'No'}}),409);
-  expect('admin projects list',await request('GET','/admin/projects?status=pending_review',{token:adminToken}),200);
-  expect('admin project detail',await request('GET',`/admin/projects/${draftId}`,{token:adminToken}),200);
-  const checks = Object.fromEntries(['costsReasonable','totalMatchesTarget','pitchClear','mediaQuality','noMisleadingClaims','completionDateRealistic','schoolInGoodStanding'].map((key)=>[key,true]));
-  expect('admin review rejects incomplete checklist',await request('PUT',`/admin/projects/${draftId}/review`,{token:adminToken,body:{checks:{pitchClear:true}}}),400);
-  expect('admin project review',await request('PUT',`/admin/projects/${draftId}/review`,{token:adminToken,body:{checks,note:'Reviewed'}}),200);
-  expect('admin project approval',await request('POST',`/admin/projects/${draftId}/approve`,{token:adminToken,body:{}}),200);
-  const editProjectId=await makeProject(schoolToken,`Edits Project ${tag}`,1000);
-  await supabase.from('projects').update({status:'pending_review'}).eq('id',editProjectId);
-  expect('admin request project edits',await request('POST',`/admin/projects/${editProjectId}/request-edits`,{token:adminToken,body:{note:'Please revise'}}),200);
-  const declinedProjectId=await makeProject(schoolToken,`Decline Project ${tag}`,1000);
-  expect('admin decline project',await request('POST',`/admin/projects/${declinedProjectId}/decline`,{token:adminToken,body:{reason:'Test decline'}}),200);
+  const emailPledge = await request('POST', '/contributions', { body: { projectId: cancelProject.id, amount: 500, visibility: 'public', fullName: 'Email donor', graduationSetId: sets[0].id, receiptEmail: `email-${tag}@example.invalid` } });
+  expect('email format pledge create', emailPledge, 201);
+  const emailPledgeId = emailPledge.json.data.contributionId;
+  const waiting = async () => { const { items, total } = (await get('/schools/me/inbox?toEmail=true', schoolToken)).json.data; return { total, row: items.find((i) => i.contributionId === emailPledgeId) }; };
+  const waitingBefore = await waiting();
+  record('format: new pledge waits for an email', waitingBefore.row?.emailsSent === 0 && waitingBefore.row.lastEmailAt === null);
+  expect('format: to-email count', await get('/schools/me/inbox/to-email-count', schoolToken), 200, (r) => r.json.data.toEmail === waitingBefore.total);
+  await request('POST', `/schools/me/inbox/${emailPledgeId}/emails`, { token: schoolToken, body: { subject: 'Account details', body: 'Our account number' } });
+  record('format: an email that failed still waits', Boolean((await waiting()).row));
+  // No provider in tests, so mark the message sent by hand.
+  await supabase.from('pledge_messages').update({ delivery_status: 'sent' }).eq('contribution_id', emailPledgeId).eq('sender', 'school');
+  await supabase.from('email_log').update({ status: 'sent' }).eq('contribution_id', emailPledgeId).eq('template', 'school_message');
+  record('format: emailed pledge stops waiting', await waiting().then((now) => !now.row && now.total === waitingBefore.total - 1));
+  await Promise.all([
+    get('/schools/me/inbox', schoolToken).then((r) => expect('format: inbox row shows the last email', r, 200, (r) => { const row = r.json.data.items.find((i) => i.contributionId === emailPledgeId); return row.emailsSent === 1 && row.lastEmailPreview === 'Our account number' && row.lastEmailAt; })),
+    get(`/schools/me/inbox/${emailPledgeId}`, schoolToken).then((r) => expect('format: pledge page has status and emails', r, 200, (r) => r.json.data.receipt.status === 'pledged' && r.json.data.emails.length === 1 && r.json.data.emails[0].subject === 'Account details' && r.json.data.emails[0].sentAt)),
+    get('/admin/attention', adminToken).then((r) => expect('format: attention figures are counts', r, 200, ({ json: { data: a } }) => isNumber(a.total, a.schoolVerifications, a.projectApprovals, a.pledgeFollowUps, a.receivedThisWeek) && a.schoolVerifications >= 1 && a.pledgeFollowUps >= 1 && a.receivedThisWeek >= 2)),
+    get('/admin/stats', adminToken).then((r) => expect('format: stats count projects published this month', r, 200, (r) => r.json.data.projectsThisMonth >= 1 && r.json.data.receivedThisMonth >= 600)),
+    get(`/admin/schools/${schoolId}`, adminToken).then((r) => expect('format: admin school page', r, 200, (r) => r.json.data.contactPerson.name === 'Route Test Contact' && r.json.data.school.registrationNumber.startsWith('RT-'))),
+    get(`/admin/projects/${draftId}`, adminToken).then((r) => expect('format: admin project page', r, 200, ({ json: { data: d } }) => d.project.category === `Route Test Category ${tag}` && d.project.submittedAt && d.budgetItems[0].id)),
+    get('/admin/notes', adminToken).then((r) => expect('format: notes list has names', r, 200, (r) => Array.isArray(r.json.data) && r.json.data.some((n) => n.subjectName === `Renamed Route School ${tag}` && n.authorName === 'Route Test admin' && n.isDone === false && n.createdAt))),
+  ]);
+  const donorNote = await request('POST', '/admin/notes', { token: adminToken, body: { subjectType: 'donor', subjectId: emailPledgeId, kind: 'call', body: 'Donor note' } });
+  expect('format: a new note comes back with its donor', donorNote, 201, (r) => r.json.data.subjectName === 'Email donor');
 
-  const mediaForm = new FormData(); mediaForm.set('files',new Blob(['image'],{type:'image/png'}),'proof.png');
-  const uploadedUpdateMedia=await request('POST',`/schools/me/projects/${anonymousProject}/updates/media`,{token:schoolToken,form:mediaForm});
-  expect('school project update media upload',uploadedUpdateMedia,201);
-  const updateResult = await request('POST',`/schools/me/projects/${anonymousProject}/updates`,{token:schoolToken,body:{quickStatus:'work_started',note:'Test update',mediaIds:uploadedUpdateMedia.json.data.map((m)=>m.id)}});
-  expect('school project update create and media association',updateResult,201);
-  expect('school update list',await request('GET',`/schools/me/projects/${anonymousProject}/updates`,{token:schoolToken}),200);
-  expect('public update list',await request('GET',`/public/projects/${anonymousProject}/updates`),200);
-  expect('public update media appears',await request('GET',`/public/projects/${anonymousProject}/updates`),200,(r)=>r.json.data.some((u)=>u.media?.length));
-
-  const anonymousDonations = await request('GET','/schools/me/donations',{token:schoolToken});
-  record('school donation list masks anonymous name/email',anonymousDonations.status===200&&!anonymousDonations.text.includes(anonymousName)&&!anonymousDonations.text.includes(anonymousEmail));
-  const schoolProjectDonors=await request('GET',`/schools/me/projects/${anonymousProject}/donors`,{token:schoolToken});
-  record('school project donors mask anonymous name/email',schoolProjectDonors.status===200&&!schoolProjectDonors.text.includes(anonymousName)&&!schoolProjectDonors.text.includes(anonymousEmail));
-  expect('school inbox email filter',await request('GET','/schools/me/inbox?toEmail=true',{token:schoolToken}),200);
-  expect('school inbox read',await request('PATCH',`/schools/me/inbox/${anonId}/read`,{token:schoolToken,body:{}}),200);
-  expect('school inbox email',await request('POST',`/schools/me/inbox/${anonId}/emails`,{token:schoolToken,body:{subject:'Test',body:'Test message'}}),201);
-  const schoolPdf = await request('GET',`/schools/me/inbox/${anonId}/receipt.pdf`,{token:schoolToken,binary:true});
-  record('school receipt PDF',schoolPdf.status===200&&schoolPdf.contentType?.includes('application/pdf'));
-  if (racingContribution) expect('admin transaction mark received requires note',await request('POST',`/admin/transactions/${racingContribution}/mark-received`,{token:adminToken,body:{receivedAt:new Date().toISOString(),note:'  '}}),400);
-  if (racingContribution) expect('admin transaction mark received',await request('POST',`/admin/transactions/${racingContribution}/mark-received`,{token:adminToken,body:{receivedAt:new Date().toISOString(),note:'Test received'}}),200);
-  expect('school contribution cancellation',await request('POST',`/schools/me/contributions/${anonId}/cancel`,{token:schoolToken,body:{reason:'Already received'}}),409);
-  const {data:cancelProject,error:cancelProjectError}=await supabase.from('projects').insert({school_id:schoolId,slug:`cancel-${tag}`,title:'Cancel test',category_id:categoryId,pitch:'Test',target_amount:1000000,status:'active'}).select('id').maybeSingle();
-  if(cancelProjectError) throw new Error('Could not create cancellation fixture'); projectIds.push(cancelProject.id);
-  const cancelPledge=await request('POST','/contributions',{body:{projectId:cancelProject.id,amount:500,visibility:'public',fullName:'Cancel donor',graduationSetId:sets[0].id,receiptEmail:`cancel-${tag}@example.invalid`}});expect('cancel pledge create',cancelPledge,201);
-  expect('school contribution cancel',await request('POST',`/schools/me/contributions/${cancelPledge.json.data.contributionId}/cancel`,{token:schoolToken,body:{reason:'Test cancellation'}}),200);
-  const adminCancelPledge=await request('POST','/contributions',{body:{projectId:cancelProject.id,amount:500,visibility:'public',fullName:'Admin cancel donor',graduationSetId:sets[0].id,receiptEmail:`admin-cancel-${tag}@example.invalid`}});expect('admin cancel pledge create',adminCancelPledge,201);
-  expect('admin contribution cancel',await request('POST',`/admin/transactions/${adminCancelPledge.json.data.contributionId}/cancel`,{token:adminToken,body:{reason:'Test admin cancellation'}}),200);
-
-  for(const [method,path] of [['GET','/admin/stats'],['GET','/admin/attention'],['GET','/admin/schools'],['GET','/admin/transactions?page=1'],['GET','/admin/transactions?followUp=true'],['GET','/admin/notes'],['GET','/admin/notes?filter=follow_up_due'],['GET','/admin/notes?filter=done'],['GET','/admin/note-subjects?search=Route'],['GET','/admin/transactions/'+anonId]]) expect(`admin ${method} ${path}`,await request(method,path,{token:adminToken}),200);
-  const adminTransactions = await request('GET','/admin/transactions?page=1',{token:adminToken});
-  const adminSubjects = await request('GET',`/admin/note-subjects?search=${encodeURIComponent(anonymousName)}`,{token:adminToken});
-  record('admin transaction and donor subject responses omit anonymous identity',!adminTransactions.text.includes(anonymousName)&&!adminTransactions.text.includes(anonymousEmail)&&!adminSubjects.text.includes(anonymousName)&&!adminSubjects.text.includes(anonymousEmail));
-  expect('admin school list changes_requested filter',await request('GET','/admin/schools?status=changes_requested',{token:adminToken}),200);
-  expect('admin note create',await request('POST','/admin/notes',{token:adminToken,body:{subjectType:'school',subjectId:schoolId,kind:'follow_up',body:'Test followup',followUpDate:new Date().toISOString().slice(0,10)}}),201);
-  const note={subjectType:'school',subjectId:schoolId,kind:'call',body:'Complete note test'};
-  const savedNote=await request('POST','/admin/notes',{token:adminToken,body:note});
-  if(savedNote.status===201)expect('admin note done update',await request('PATCH',`/admin/notes/${savedNote.json.data.id}`,{token:adminToken,body:{isDone:true}}),200);
   // Categories: list with project counts, add, rename, and the refusals.
   const adminCategories = await request('GET','/admin/categories',{token:adminToken});
   expect('admin categories list counts projects',adminCategories,200,(r)=>r.json.data.find((c)=>c.id===categoryId)?.projectCount>0);
@@ -344,7 +430,7 @@ try {
   record('anonymous inbound email content and subject are hidden',anonConversation.status===200&&!anonConversation.text.includes(anonymousName)&&!anonConversation.text.includes(anonymousEmail)&&anonConversation.text.includes('Anonymous Supporter sent a reply'));
   const privacyReads=[['GET','/public/stats'],['GET','/public/categories'],['GET','/public/projects/urgent?limit=12'],['GET','/public/projects?page=1&pageSize=12'],['GET','/public/contributions/recent?limit=20'],['GET',`/public/projects/${anonymousProject}`],['GET',`/public/projects/${anonymousProject}/budget-items`],['GET',`/public/projects/${anonymousProject}/updates`],['GET',`/public/projects/${anonymousProject}/supporters`],['GET',`/public/projects/${anonymousProject}/contribution-summary`],['GET',`/contributions/${anonRef}/receipt`],['GET','/schools/me'],['GET','/schools/me/verification-status'],['GET','/schools/me/dashboard'],['GET','/schools/me/projects'],['GET',`/schools/me/projects/${anonymousProject}`],['GET',`/schools/me/projects/${anonymousProject}/updates`],['GET',`/schools/me/projects/${anonymousProject}/donors`],['GET','/schools/me/donations'],['GET','/schools/me/donors'],['GET','/schools/me/inbox'],['GET','/schools/me/inbox/to-email-count'],['GET','/schools/me/inbox/unread-count'],['GET',`/schools/me/inbox/${anonId}`]];
   let privacyPassed=true;
-  for(const [method,path] of privacyReads){const result=await request(method,path,{token:schoolToken});if(result.status<200||result.status>=300||result.text.includes(anonymousName)||result.text.includes(anonymousEmail))privacyPassed=false;}
+  await pool(privacyReads, async ([method,path]) => {const result=await request(method,path,{token:schoolToken});if(result.status<200||result.status>=300||result.text.includes(anonymousName)||result.text.includes(anonymousEmail))privacyPassed=false;});
   record('anonymous name/email absent from all public and school JSON read routes',privacyPassed);
   const otherSchoolInbox = await request('GET','/schools/me/inbox',{token:secondSchoolToken});
   record('second school cannot see first school inbox records',otherSchoolInbox.status===200&&!otherSchoolInbox.text.includes(anonRef)&&otherSchoolInbox.json.data.items.length===0);
@@ -362,7 +448,7 @@ try {
     ['POST',`/schools/me/contributions/${anonId}/cancel`,{reason:'forbidden'}],
     ['DELETE',`/schools/me/change-requests/${changeRequest.json.data.requestId}`],
   ];
-  for(const [method,path,body,binary] of crossSchoolCases){const result=await request(method,path,{token:secondSchoolToken,body:body instanceof FormData?undefined:body,form:body instanceof FormData?body:undefined,binary:Boolean(binary)});record(`cross-school denied ${method} ${path.split('/').slice(-2).join('/')}`,result.status===404,`HTTP ${result.status}, expected 404`);}
+  await pool(crossSchoolCases, async ([method,path,body,binary]) => {const result=await request(method,path,{token:secondSchoolToken,body:body instanceof FormData?undefined:body,form:body instanceof FormData?body:undefined,binary:Boolean(binary)});record(`cross-school denied ${method} ${path.split('/').slice(-2).join('/')}`,result.status===404,`HTTP ${result.status}, expected 404`);});
 
   const loginAttempts=await Promise.all(Array.from({length:12},()=>request('POST','/auth/schools/login',{body:{schoolName:'Wrong',identifier:`missing-${tag}@example.invalid`,password:'wrong'}})));
   record('school login throttles after its limit',loginAttempts.some((result)=>result.status===429));
@@ -379,9 +465,9 @@ try {
   expect('root /me without token',await request('GET','/me'),401);
 
   const schoolProtected=[['GET','/schools/me'],['PATCH','/schools/me'],['GET','/schools/me/verification-status'],['POST','/schools/me/documents'],['POST','/schools/me/logo'],['GET','/schools/me/dashboard'],['GET','/schools/me/projects'],['POST','/schools/me/projects'],['GET',`/schools/me/projects/${draftId}`],['PATCH',`/schools/me/projects/${draftId}`],['PUT',`/schools/me/projects/${draftId}/budget-items`],['POST',`/schools/me/projects/${draftId}/submit`],['POST',`/schools/me/projects/${draftId}/media`],['DELETE',`/schools/me/projects/${draftId}/media/00000000-0000-0000-0000-000000000000`],['GET',`/schools/me/projects/${anonymousProject}/updates`],['POST',`/schools/me/projects/${anonymousProject}/updates`],['POST',`/schools/me/projects/${anonymousProject}/updates/media`],['GET',`/schools/me/projects/${anonymousProject}/donors`],['GET','/schools/me/donations'],['GET','/schools/me/donors'],['GET','/schools/me/inbox'],['GET','/schools/me/inbox/to-email-count'],['GET','/schools/me/inbox/unread-count'],['GET',`/schools/me/inbox/${anonId}`],['PATCH',`/schools/me/inbox/${anonId}/read`],['POST',`/schools/me/inbox/${anonId}/emails`],['GET',`/schools/me/inbox/${anonId}/receipt.pdf`],['POST',`/schools/me/contributions/${anonId}/mark-received`],['POST',`/schools/me/contributions/${anonId}/cancel`],['POST','/schools/me/change-requests'],['DELETE','/schools/me/change-requests/00000000-0000-0000-0000-000000000000']];
-  for(const [method,path] of schoolProtected){expect(`missing token ${method} ${path}`,await request(method,path),401);expect(`wrong role ${method} ${path}`,await request(method,path,{token:adminToken}),403);}
+  await pool(schoolProtected, async ([method,path]) => {expect(`missing token ${method} ${path}`,await request(method,path),401);expect(`wrong role ${method} ${path}`,await request(method,path,{token:adminToken}),403);});
   const adminProtected=[['GET','/admin/categories'],['POST','/admin/categories'],['PATCH',`/admin/categories/${categoryId}`],['GET','/admin/stats'],['GET','/admin/attention'],['GET','/admin/schools'],['GET',`/admin/schools/${schoolId}`],['GET',`/admin/school-documents/${docsResponse[0].id}/url`],['PATCH',`/admin/school-documents/${docsResponse[0].id}`],['POST',`/admin/schools/${schoolId}/approve`],['POST',`/admin/schools/${schoolId}/request-changes`],['POST',`/admin/schools/${schoolId}/decline`],['GET','/admin/school-change-requests'],['POST','/admin/school-change-requests/00000000-0000-0000-0000-000000000000'],['GET','/admin/projects'],['GET',`/admin/projects/${draftId}`],['PUT',`/admin/projects/${draftId}/review`],['POST',`/admin/projects/${draftId}/approve`],['POST',`/admin/projects/${draftId}/request-edits`],['POST',`/admin/projects/${draftId}/decline`],['GET','/admin/transactions'],['GET',`/admin/transactions/${anonId}`],['POST',`/admin/transactions/${anonId}/mark-received`],['POST',`/admin/transactions/${anonId}/cancel`],['POST',`/admin/transactions/${anonId}/resend-receipt`],['GET','/admin/notes'],['POST','/admin/notes'],['GET','/admin/note-subjects'],['PATCH','/admin/notes/00000000-0000-0000-0000-000000000000']];
-  for(const [method,path] of adminProtected){expect(`missing token ${method} ${path}`,await request(method,path),401);expect(`wrong role ${method} ${path}`,await request(method,path,{token:schoolToken}),403);}
+  await pool(adminProtected, async ([method,path]) => {expect(`missing token ${method} ${path}`,await request(method,path),401);expect(`wrong role ${method} ${path}`,await request(method,path,{token:schoolToken}),403);});
 } catch (error) {
   record('test harness exception', false, error.message);
 } finally {
