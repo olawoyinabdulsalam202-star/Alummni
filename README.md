@@ -22,6 +22,7 @@ Copy `server/.env.example` to `server/.env` and set values locally and in the se
 | `BREVO_API_KEY` | yes in production | Brevo API key; email is disabled in development when unset |
 | `EMAIL_FROM` | yes in production | Verified sender email address |
 | `EMAIL_FROM_NAME` | no | Sender display name |
+| `WEB_APP_URL` | no | Public site address, for sign-in links in school emails; defaults to the current Vercel address |
 | `EMAIL_REPLY_DOMAIN` | yes for inbound replies | Email subdomain that routes pledge replies to the email provider |
 | `EMAIL_WEBHOOK_SECRET` | yes for webhooks | Provider signing secret used to verify inbound and event webhooks |
 | `RATE_LIMIT_WINDOW_MS` | no | Rate-limit window in milliseconds; defaults to 900000 |

@@ -127,6 +127,15 @@ router.post('/schools/me/documents', upload.array('files', 10), async (req, res)
     const { data, error } = await supabase.from('school_documents').insert({ school_id: school.id, doc_type: docTypes[index], storage_path: path, file_name: file.originalname, size_bytes: file.size, is_valid: false }).select('id,doc_type,file_name,size_bytes').maybeSingle();
     if (error) return fail(res, 500, 'Could not save document'); saved.push({ id: data.id, docType: data.doc_type, fileName: data.file_name, size: data.size_bytes });
   }
+  // A new file replaces the earlier one of its type. Approval needs every
+  // document valid, so a rejected copy left behind would block it.
+  const { data: replaced, error: replaceError } = await supabase.from('school_documents').delete().eq('school_id', school.id)
+    .in('doc_type', docTypes).not('id', 'in', `(${saved.map((d) => d.id).join(',')})`).select('storage_path');
+  if (replaceError) return fail(res, 500, 'Could not replace the earlier document');
+  if (replaced.length) {
+    const { error: removeError } = await supabase.storage.from('school-documents').remove(replaced.map((d) => d.storage_path));
+    if (removeError) console.error('Could not remove replaced school documents from storage');
+  }
   const { error: schoolUpdateError } = await supabase.from('schools').update({ status: 'pending', reviewer_note: null }).eq('id', school.id);
   if (schoolUpdateError) return fail(res, 500, 'Could not update school verification status');
   res.status(201).json({ data: saved });

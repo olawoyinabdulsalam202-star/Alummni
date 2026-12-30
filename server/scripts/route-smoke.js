@@ -263,6 +263,15 @@ try {
     }
     expect('admin school approval after valid documents',await request('POST',`/admin/schools/${schoolId}/approve`,{token:adminToken,body:{}}),200);
     expect('admin school request changes',await request('POST',`/admin/schools/${schoolId}/request-changes`,{token:adminToken,body:{note:'Please review updated details'}}),200);
+    // The round trip: the school sees the note, sends a new file, and only that file needs checking again.
+    expect('school sees what to change',await request('GET','/schools/me/verification-status',{token:schoolToken}),200,(r)=>r.json.data.status==='changes_requested'&&r.json.data.reviewerNote==='Please review updated details');
+    const fixedForm = new FormData(); fixedForm.set('docType','accreditation'); fixedForm.set('files',new Blob(['%PDF-1.4 fixed'],{type:'application/pdf'}),'fixed.pdf');
+    const fixedDoc = await request('POST','/schools/me/documents',{token:schoolToken,form:fixedForm}); expect('school uploads a corrected document',fixedDoc,201);
+    const oldAccreditation = docsResponse[1]; docsResponse[1] = fixedDoc.json.data[0];
+    expect('corrected document replaces the old one and returns to review',await request('GET',`/admin/schools/${schoolId}`,{token:adminToken}),200,({json:{data:d}})=>d.school.status==='pending'&&d.documents.length===3&&!d.documents.some((x)=>x.id===oldAccreditation.id)&&d.documents.every((x)=>x.isValid===(x.id!==docsResponse[1].id)));
+    expect('approval waits for the corrected document',await request('POST',`/admin/schools/${schoolId}/approve`,{token:adminToken,body:{}}),409);
+    await request('PATCH',`/admin/school-documents/${docsResponse[1].id}`,{token:adminToken,body:{isValid:true}});
+    expect('school approved after its changes',await request('POST',`/admin/schools/${schoolId}/approve`,{token:adminToken,body:{}}),200);
     expect('admin school decline',await request('POST',`/admin/schools/${schoolId}/decline`,{token:adminToken,body:{reason:'Test decline'}}),200);
     },
     // project review

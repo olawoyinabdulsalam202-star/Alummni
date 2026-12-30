@@ -4,6 +4,7 @@ import { requireUser, requireRole, requireMfa } from '../middleware/auth.js';
 import { sendSchoolMessage, sendReceipt } from '../email.js';
 import { budgetLine, money, sentStatuses } from '../lib/projects.js';
 import { pageSlugs, pageView, readSections } from '../lib/pages.js';
+import { schoolEmail } from '../lib/schoolEmails.js';
 
 const router = Router();
 router.use(requireUser, requireRole('admin'), requireMfa);
@@ -99,7 +100,7 @@ async function schoolDecision(req, res, status, note) {
   const { error } = await supabase.from('schools').update({ status, reviewer_note: note || null, ...(status === 'approved' ? { verified_at: new Date().toISOString() } : {}) }).eq('id', school.id);
   if (error) return fail(res, 500, 'Could not update school');
   const log = await audit(req.user.id, `school_${status}`, 'school', school.id, { note }); if (log.error) return fail(res, 500, 'Could not record decision');
-  await sendSchoolMessage({ to: school.contact_email, subject: `Alumni Fund school review: ${status}`, body: note || `Your school was ${status}.` });
+  await sendSchoolMessage({ to: school.contact_email, ...schoolEmail(status, note) });
   res.json({ data: { status } });
 }
 router.post('/schools/:schoolId/approve', (req, res) => schoolDecision(req, res, 'approved', req.body?.note));

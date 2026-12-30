@@ -12,6 +12,7 @@
     "test:mailer": "node scripts/mailer.test.js",
     "test:admin-script": "node scripts/admin-account.test.js",
     "test:pages": "node scripts/pages.test.js",
+    "test:school-emails": "node scripts/school-emails.test.js",
     "test:auth": "node scripts/auth-middleware.test.js",
     "create-admin": "node --env-file=.env scripts/create-admin.js"
   },
