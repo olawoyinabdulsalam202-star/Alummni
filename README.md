@@ -57,7 +57,7 @@ Every `/admin/*` route requires a session that passed an authenticator app code:
 - Set these application variables in Render: `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `SUPABASE_PUBLISHABLE_KEY`, and `CORS_ORIGINS`. `CORS_ORIGINS` is a comma-separated list of exact frontend origins, such as `https://alumni.example.org`; do not include a wildcard or trailing slash. Local origins such as `http://localhost:3000` are supported.
 - For email delivery and signed email webhooks, also set `BREVO_API_KEY`, `EMAIL_FROM`, `EMAIL_FROM_NAME`, `EMAIL_REPLY_DOMAIN`, and `EMAIL_WEBHOOK_SECRET`. `PORT` is supplied by Render. `RATE_LIMIT_WINDOW_MS` is optional and defaults to 900000. Seed-only `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`, `SEED_SCHOOL_EMAIL`, and `SEED_SCHOOL_PASSWORD` are needed only when running the seed script.
 - In Supabase Authentication, enable TOTP multi-factor (required for admin sign-in) and turn off "Allow new users to sign up": schools register through `POST /auth/schools/register` and admins through `npm run create-admin`, both with the server secret, so public sign-up isn't needed.
-- Apply migrations in this order: `supabase/migrations/20261215000000_initial_schema.sql`, `supabase/migrations/20261219000000_changes.sql`, then `supabase/migrations/20261223000000_atomic_pledges.sql`.
+- Apply migrations in this order: `supabase/migrations/20261215000000_initial_schema.sql`, `supabase/migrations/20261219000000_changes.sql`, `supabase/migrations/20261223000000_atomic_pledges.sql`, then `supabase/migrations/20261230000000_site_pages.sql` (Help and Terms pages).
 - Ensure these Supabase Storage buckets exist: `project-media` (public read; uploads through the server), `school-logos` (public read; uploads through the server), and `school-documents` (private; admins receive short-lived signed URLs). Project update media uses `project-media`. Receipt PDFs are generated in memory and streamed from the API; no receipt file is written to the service disk or persisted in a bucket.
 - After deploy, configure the email provider's signed inbound webhook at `https://<service>.onrender.com/webhooks/email-inbound` and its delivery-event webhook at `https://<service>.onrender.com/webhooks/email-events`. Alumni Fund does not accept in-app payments and has no payment-provider webhook.
 - Render settings: root directory `server`; build command `npm ci`; start command `npm start`; health check path `/health`. The service binds to `0.0.0.0` and trusts one proxy hop.
@@ -73,6 +73,7 @@ All JSON responses use `{ "data": ... }` on success and `{ "error": { "message":
 | GET | `/health` |
 | GET | `/public/stats` |
 | GET | `/public/categories` |
+| GET | `/public/pages/:slug` (`help` or `terms`) |
 | GET | `/public/projects/urgent?limit=` |
 | GET | `/public/projects?search=&location=&category=&sort=&page=&pageSize=` |
 | GET | `/public/contributions/recent?limit=` |
@@ -153,6 +154,7 @@ All JSON responses use `{ "data": ... }` on success and `{ "error": { "message":
 | GET, POST | `/admin/notes` |
 | GET, POST | `/admin/categories` |
 | PATCH | `/admin/categories/:categoryId` |
+| PUT | `/admin/pages/:slug` (`help` or `terms`) |
 | GET | `/admin/note-subjects?search=` |
 | PATCH | `/admin/notes/:noteId` |
 

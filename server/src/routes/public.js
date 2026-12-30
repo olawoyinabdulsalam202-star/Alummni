@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { supabase } from '../supabase.js';
 import { budgetLine, daysLeft, money } from '../lib/projects.js';
+import { pageSlugs, pageView } from '../lib/pages.js';
 
 const router = Router();
 const fail = (res, status, message) => res.status(status).json({ error: { message } });
@@ -38,6 +39,14 @@ router.get('/stats', async (req, res) => {
   ]);
   if (totalsError || schoolsError || projectsError) return fail(res, 500, 'Could not load platform stats');
   res.json({ data: { totalRaised: money(totals.reduce((sum, row) => sum + Number(row.amount), 0)), schoolsHelped: schools || 0, projectCount: projects || 0 } });
+});
+
+// "Help and FAQs" and "Terms and privacy"; admins save them with PUT /admin/pages/:slug.
+router.get('/pages/:slug', async (req, res) => {
+  if (!pageSlugs.includes(req.params.slug)) return fail(res, 404, 'Page not found');
+  const { data, error } = await supabase.from('site_pages').select('slug,sections,updated_at').eq('slug', req.params.slug).maybeSingle();
+  if (error || !data) return fail(res, 500, 'Could not load page');
+  res.json({ data: pageView(data) });
 });
 
 router.get('/categories', async (req, res) => {

@@ -1,6 +1,11 @@
 # Alumni Fund backend progress
 
-Updated 29 December 2026.
+Updated 30 December 2026.
+
+## Help and Terms pages
+
+- New table `site_pages` (`20261230000000_site_pages.sql`, run it before deploying). `GET /public/pages/:slug` reads a page and `PUT /admin/pages/:slug` replaces it; the slugs are `help` and `terms`.
+- `npm run test:pages` checks both offline, so a test never changes the live pages. `test:routes` only reads them and checks refusals.
 
 ## Replies aligned with the web and admin apps
 

@@ -3,6 +3,7 @@ import { supabase } from '../supabase.js';
 import { requireUser, requireRole, requireMfa } from '../middleware/auth.js';
 import { sendSchoolMessage, sendReceipt } from '../email.js';
 import { budgetLine, money, sentStatuses } from '../lib/projects.js';
+import { pageSlugs, pageView, readSections } from '../lib/pages.js';
 
 const router = Router();
 router.use(requireUser, requireRole('admin'), requireMfa);
@@ -287,6 +288,24 @@ router.patch('/categories/:categoryId', async (req, res) => {
   const log = await audit(req.user.id, 'rename_category', 'category', id, { from: before.name, to: name });
   if (log.error) console.error('Could not record rename_category in the audit log');
   res.json({ data: categoryView(data) });
+});
+
+// Help and Terms: saving replaces the whole page, and it is public at once
+// (GET /public/pages/:slug). The audit log keeps the text it replaced.
+router.put('/pages/:slug', async (req, res) => {
+  const { slug } = req.params;
+  if (!pageSlugs.includes(slug)) return fail(res, 404, 'Page not found');
+  const { sections, problem } = readSections(req.body?.sections);
+  if (problem) return fail(res, 400, problem);
+  const { data: before, error: lookupError } = await supabase.from('site_pages').select('id,sections').eq('slug', slug).maybeSingle();
+  if (lookupError || !before) return fail(res, 500, 'Could not save page');
+  const { data, error } = await supabase.from('site_pages')
+    .update({ sections, updated_by: req.user.id, updated_at: new Date().toISOString() })
+    .eq('slug', slug).select('slug,sections,updated_at').maybeSingle();
+  if (error || !data) return fail(res, 500, 'Could not save page');
+  const log = await audit(req.user.id, 'update_page', 'site_page', before.id, { slug, previous: before.sections });
+  if (log.error) console.error('Could not record update_page in the audit log');
+  res.json({ data: pageView(data) });
 });
 
 export default router;
